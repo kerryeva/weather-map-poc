@@ -67,10 +67,13 @@ jobs:
             mv "$RUNNER_TEMP/scheduled-metadata.json" "$RUNNER_TEMP/scheduled-metadata-GFS.json"
           fi
       - name: Prepare batch for each ready model
+        id: prep
         if: env.SCOPE == 'auto'
         env:
           IFS_PUBLISH: ${{ steps.ifs.outputs.publish }}
           GFS_PUBLISH: ${{ steps.gfs.outputs.publish }}
+          IFS_PROCESSOR: ${{ steps.ifs.outputs.processor }}
+          GFS_PROCESSOR: ${{ steps.gfs.outputs.processor }}
           IFS_R2_ACCOUNT_ID: ${{ secrets.IFS_R2_ACCOUNT_ID }}
           GFS_R2_ACCOUNT_ID: ${{ secrets.GFS_R2_ACCOUNT_ID }}
           IFS_BUCKET: ${{ secrets.IFS_R2_BUCKET }}
@@ -81,6 +84,17 @@ jobs:
           GFS_SECRET: ${{ secrets.GFS_R2_SECRET_ACCESS_KEY }}
         shell: bash
         run: |
+          # 中断起报续跑时优先沿用开工提交，仅在旧提交尚不支持 --prepare-only 分片机制时安全退回当前提交。
+          resolve_processor() {
+            candidate="$1"
+            if [ -n "$candidate" ] && [ "$candidate" != "$GITHUB_SHA" ] \
+              && git merge-base --is-ancestor "$candidate" "$GITHUB_SHA" \
+              && git show "$candidate:scripts/batch.py" 2>/dev/null | grep -q -- '--prepare-only'; then
+              printf '%s\n' "$candidate"
+            else
+              printf '%s\n' "$GITHUB_SHA"
+            fi
+          }
           # 只有这里清旧批与登记调度尝试，分片只负责上传各自时次。
           prepare() {
             model="$1"; metadata="$2"; processor="$3"
@@ -95,20 +109,36 @@ jobs:
             # begin 只认固定的 scheduled-metadata.json，按模式换回它要的那一份。
             cp "$metadata" "$RUNNER_TEMP/scheduled-metadata.json"
             python automation/production.py begin
-            python scripts/batch.py --metadata "$metadata" --model "$MODEL" --profile full --leads all --mode r2 \
+            batch_script="scripts/batch.py"
+            if [ "$processor" != "$GITHUB_SHA" ]; then
+              stage="$RUNNER_TEMP/processor-$model"
+              rm -rf "$stage"
+              mkdir -p "$stage"
+              git archive "$processor" | tar -x -C "$stage"
+              batch_script="$stage/scripts/batch.py"
+            fi
+            python "$batch_script" --metadata "$metadata" --model "$MODEL" --profile full --leads all --mode r2 \
               --shard 0/4 --prepare-only --product-workers 4 --work "$RUNNER_TEMP/work" --report "$RUNNER_TEMP/report/run.json"
           }
+          ifs_resolved="$(resolve_processor "$IFS_PROCESSOR")"
+          gfs_resolved="$(resolve_processor "$GFS_PROCESSOR")"
           if [ "$IFS_PUBLISH" = 'true' ]; then
-            prepare IFS "$RUNNER_TEMP/scheduled-metadata-IFS.json" "$GITHUB_SHA"
+            prepare IFS "$RUNNER_TEMP/scheduled-metadata-IFS.json" "$ifs_resolved"
           fi
           if [ "$GFS_PUBLISH" = 'true' ]; then
-            prepare GFS "$RUNNER_TEMP/scheduled-metadata-GFS.json" "$GITHUB_SHA"
+            prepare GFS "$RUNNER_TEMP/scheduled-metadata-GFS.json" "$gfs_resolved"
           fi
+          {
+            echo "ifs_processor=$ifs_resolved"
+            echo "gfs_processor=$gfs_resolved"
+          } >> "$GITHUB_OUTPUT"
       - name: Choose shard targets
         id: plan
         env:
           IFS_PUBLISH: ${{ steps.ifs.outputs.publish }}
           GFS_PUBLISH: ${{ steps.gfs.outputs.publish }}
+          IFS_PROCESSOR: ${{ steps.prep.outputs.ifs_processor }}
+          GFS_PROCESSOR: ${{ steps.prep.outputs.gfs_processor }}
         shell: bash
         run: |
           python - <<'PY'
@@ -118,12 +148,16 @@ jobs:
           if scope == 'auto':
               for model in ('IFS', 'GFS'):
                   if os.environ.get(model + '_PUBLISH') == 'true':
-                      # 分片矩阵固定用本次运行的代码：旧版本没有 --shard，恢复旧处理器只会在第一步就退出。
+                      processor = os.environ.get(model + '_PROCESSOR') or os.environ['GITHUB_SHA']
                       for shard in range(4):
                           targets.append({'model': model, 'shard': shard, 'total': 4,
-                                          'processor': os.environ['GITHUB_SHA']})
+                                          'processor': processor})
+          elif scope == 'height':
+              # 500hPa 首图仅含 F000 单时次，每模式只派一个任务，避免四个分片互抢写入租约。
+              for model in ('IFS', 'GFS'):
+                  targets.append({'model': model, 'shard': 0, 'total': 1, 'processor': os.environ['GITHUB_SHA']})
           else:
-              # 手动触发同样按分片跑：33 个时次单任务约 5.7 小时，必然撞 main() 里的 5 小时上限。
+              # 手动 full 同样按分片跑：33 个时次单任务约 5.7 小时，必然撞 main() 里的 5 小时上限。
               for model in ('IFS', 'GFS'):
                   for shard in range(4):
                       targets.append({'model': model, 'shard': shard, 'total': 4, 'processor': os.environ['GITHUB_SHA']})
@@ -213,7 +247,8 @@ jobs:
           REVISION: ${{ matrix.processor }}
         run: |
           git merge-base --is-ancestor "$REVISION" "$GITHUB_SHA"
-          git restore --source="$REVISION" -- scripts src package.json package-lock.json requirements.txt
+          git rm -rf --ignore-unmatch scripts src
+          git checkout "$REVISION" -- scripts src package.json package-lock.json requirements.txt
       - name: Install processor
         run: |
           npm ci --ignore-scripts --no-audit --no-fund

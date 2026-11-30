@@ -106,3 +106,12 @@ test('等值线坐标落在真实格点上，不偏半格',()=>{
   assert.ok(lats.length>0);
   for(const lat of lats)assert.ok(Math.abs(lat/10-Math.round(lat/10))<1e-9,'纬度偏了半格：'+lat);
 });
+
+test('温露差最小场值落在首档内部时不生成虚假阈值',()=>{
+  const grid={nx:8,ny:5,lonMin:-180,latMin:-90,dx:45,dy:45};
+  const values=new Float32Array(40).fill(0.5);
+  const geo=fillBands('dew',values,grid);
+  assert.equal(geo.features.length,1);
+  assert.equal(geo.features[0].properties.value,0);
+  assert.equal(geo.features[0].properties.color,'#307fb2');
+});

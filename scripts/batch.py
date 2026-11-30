@@ -113,8 +113,9 @@ class DiskMonitor:
         self.lowest_free=min(self.lowest_free,free);self.peak_work=max(self.peak_work,size)
         if free<self.min_free:self.error='临时磁盘剩余空间低于保留量'
         if size>self.max_work:self.error='工作目录超过安全容量'
-        if self.error and self.child and self.child.poll() is None:
-            try:os.killpg(self.child.pid,signal.SIGTERM)
+        child=self.child
+        if self.error and child and child.poll() is None:
+            try:os.killpg(child.pid,signal.SIGTERM)
             except ProcessLookupError:pass
 
     def check(self):
@@ -164,10 +165,13 @@ def execute(command,monitor,log,timeout=1200,label='处理阶段'):
                 raise StageFailure(f'{label}退出码 {child.returncode}')
         finally:
             if child.poll() is None:
-                os.killpg(child.pid,signal.SIGTERM)
+                try:os.killpg(child.pid,signal.SIGTERM)
+                except ProcessLookupError:pass
                 try:child.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    os.killpg(child.pid,signal.SIGKILL);child.wait()
+                    try:os.killpg(child.pid,signal.SIGKILL)
+                    except ProcessLookupError:pass
+                    child.wait()
             monitor.child=None
     return time.monotonic()-start
 
@@ -365,7 +369,7 @@ def main():
                 else:
                     store=R2Store(args.bucket)
                 lease=acquire_lease_wait(store,shard)
-                if not isinstance(lease,LocalStore):
+                if not isinstance(store,LocalStore):
                     heartbeat=LeaseHeartbeat(store,lease,key=lease_key(shard)).start()
                     # 取消时先走 finally 释放租约，而不是留下长时间的空锁。
                     def _terminate(signum,frame):
@@ -395,6 +399,7 @@ def main():
                 publisher.put_json(progress,{'run':report['run'],'processing_sha256':fingerprint,'processor_commit':os.environ.get('PROCESSOR_COMMIT'),'status':'incomplete',
                     'shard':args.shard,'leads':[x['lead'] for x in plan]})
                 if args.prepare_only:
+                    report['status']='prepared';save()
                     step_summary(['### 批次准备完成','',f"- 模式：{model}｜起报：{report['run']}",f"- run_id：{run_id}",f"- 时次：{len(plan)}"])
                     print(json.dumps({'status':'prepared','run_id':run_id,'leads':len(plan),'run':report['run']}));return
             report['status']='running';failures=[];report['failures']=failures;save()
@@ -565,7 +570,7 @@ def model_store(model,prefix):
 
 # 只有真正决定瓦片字节的文件才进源指纹：run_id 由指纹派生，而客户端缓存键含 run_id，
 # 所以把「租约/清理/摘要」这类基础设施代码也算进来，会让一次无关提交把所有人的本地缓存作废。
-TILE_SOURCES=[('src',None),('scripts',{'extract.py','model_sources.py','regrid.mjs','render.mjs','render-pool.mjs','clean_tiles.py','pack_one.py'})]
+TILE_SOURCES=[('src',None),('scripts',{'extract.py','model_sources.py','regrid.mjs','render.mjs','render-pool.mjs','clean_source.py','clean_tiles.py','pack_one.py'})]
 
 def source_fingerprint():
     digest=hashlib.sha256()
@@ -625,10 +630,14 @@ class LeaseHeartbeat:
         self.key=key or prefix+LOCK_NAME
         self.lost=False;self.beats=0;self.errors=0;self._stop=threading.Event();self._thread=None
     def beat(self):
+        if self._stop.is_set():
+            return False
         try:
             lock=self.store.read_json(self.key)
             if not lock or lock.get('token')!=self.token:
                 self.lost=True;return False
+            if self._stop.is_set():
+                return False
             self.store.put(self.key,encoded({'token':self.token,'expires':time.time()+self.seconds}))
         except Exception as error:
             # 临时性存储故障不该让心跳线程退出；连续三次都续不上（约 30 分钟）等同租约已失效。
@@ -644,6 +653,8 @@ class LeaseHeartbeat:
         self._thread=threading.Thread(target=self._loop,daemon=True,name='lease-heartbeat');self._thread.start();return self
     def stop(self):
         self._stop.set()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=15)
 
 def acquire_lease(store,shard=None):
     """排他租约：TTL 由心跳续期（默认 30 分钟，每 10 分钟一次），进程被取消也不会长时间占锁。"""

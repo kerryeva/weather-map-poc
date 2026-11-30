@@ -165,16 +165,24 @@ def select_job(store, model, now, fetch, queue_limit=DEFAULT_QUEUE_LIMIT):
     completed = latest.get('run_id', '')[:10]
     active = available.get('run_id', '')[:10]
     unfinished = active if active > completed and not available.get('complete') else None
+    cooldown_cycle = None
     for run in candidate_runs(now, completed, unfinished):
+        cid = cycle_id(run)
+        # 空桶降序扫描时若最新起报在冷却中，不退回旧起报；已有基线升序扫描时若旧起报冷却中，允许继续检查更新的起报。
+        if cooldown_cycle and cid <= cooldown_cycle:
+            continue
         bundle = fetch(run)
         if bundle:
             attempt = store.read_json(prefix + 'scheduler-attempt.json') or {}
-            if (attempt.get('cycle') == cycle_id(run) and now.timestamp() < attempt['retry_after']
+            if (attempt.get('cycle') == cid and now.timestamp() < attempt['retry_after']
                     and backoff_applies(attempt, os.environ.get('GITHUB_SHA', ''))):
                 larger_queue = queue_limit > attempt.get('queue_limit', DEFAULT_QUEUE_LIMIT)
-                if unfinished != cycle_id(run) or not larger_queue:
-                    return 'retry cooling down: ' + cycle_id(run), None
-            return 'ready: ' + model + ' ' + cycle_id(run), bundle
+                if unfinished != cid or not larger_queue:
+                    cooldown_cycle = cid
+                    continue
+            return 'ready: ' + model + ' ' + cid, bundle
+    if cooldown_cycle:
+        return 'retry cooling down: ' + cooldown_cycle, None
     if completed and now-datetime.strptime(completed,'%Y%m%d%H').replace(tzinfo=UTC)>timedelta(hours=30):
         raise RuntimeError('发布目录超过30小时未更新，未发现可运行的完整源；下个定时任务会继续检查')
     return 'no newer complete source; last published: ' + (completed or 'none'), None
@@ -191,6 +199,14 @@ def processor_revision(store, cycle, current):
             raise SafetyStop('正在制作的批次编号无效')
         progress = store.read_json(store.prefix + 'runs/' + run_id + '/progress.json') or {}
         revision = progress.get('processor_commit')
+        if not revision:
+            for shard_index in range(4):
+                shard_progress = store.read_json(
+                    store.prefix + f'runs/{run_id}/progress-p{shard_index}.json'
+                ) or {}
+                if shard_progress.get('processor_commit'):
+                    revision = shard_progress['processor_commit']
+                    break
         if not revision and attempt.get('cycle') == cycle:
             revision = attempt.get('processor_commit')
         # 升级前已在两个正式桶发布的批次没有记录提交号。

@@ -19,9 +19,12 @@ export function fillBands(id,values,grid,{sigma=0,onSmoothing,variant}={}){
  let min=Infinity,max=-Infinity;
  for(const v of field)if(Number.isFinite(v)){min=Math.min(min,v);max=Math.max(max,v);}
  if(min===Infinity)return {type:'FeatureCollection',features:[]};
- const epsilon=1e-5,levels=[min-epsilon,...definition.breaks];
- if(id==='rh'||id==='dew')levels[levels.length-1]=nextAbove(levels.at(-1));
- if(id==='cape')levels[1]=nextAbove(levels[1]);
+ const epsilon=1e-5,baseBreaks=[...definition.breaks];
+ if(id==='rh'||id==='dew')baseBreaks[baseBreaks.length-1]=nextAbove(baseBreaks.at(-1));
+ if(id==='cape')baseBreaks[0]=nextAbove(baseBreaks[0]);
+ // 仅当存在下界外开放色阶（如 vort）且场最小值低于首档阈值时才补充 min - epsilon，避免把首档劈成两段。
+ const needsLowerFloor=min<baseBreaks[0]&&fillColor(id,min-epsilon,variant)!==null;
+ const levels=needsLowerFloor?[min-epsilon,...baseBreaks]:baseBreaks;
  const scale=dynamicScale(id,variant);
  const thresholds=scale?dynamicThresholds(scale,min,max):[...new Set(levels)].filter(v=>v<=max+epsilon).sort((a,b)=>a-b);
  const nx=grid.nx+2,padded=new Float64Array(nx*grid.ny);

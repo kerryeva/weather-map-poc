@@ -1,4 +1,4 @@
-import {readFile,writeFile,mkdir,link} from 'node:fs/promises';
+import {readFile,writeFile,mkdir,link,rm} from 'node:fs/promises';
 import {endianness} from 'node:os';
 import {GRID} from '../src/catalog.mjs';
 import {regrid,GFS013_GRID} from '../src/regrid.mjs';
@@ -12,7 +12,7 @@ for(const row of rows) {
   const source=job.inputDir+'/'+row.variable+'.f32',target=job.outputDir+'/'+row.variable+'.f32';
   const grid=job.domain==='ncep_gfs013'?GFS013_GRID:GRID;
   if(row.shape[0]!==grid.ny||row.shape[1]!==grid.nx)throw Error('源网格尺寸变化');
-  if(job.domain!=='ncep_gfs013')await link(source,target);
+  if(job.domain!=='ncep_gfs013'){await rm(target,{force:true});await link(source,target);}
   else {
     const bytes=await readFile(source);
     if(bytes.length!==grid.nx*grid.ny*4)throw Error('原生字段长度不正确');
