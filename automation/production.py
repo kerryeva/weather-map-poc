@@ -174,8 +174,14 @@ def select_job(store, model, now, fetch, queue_limit=DEFAULT_QUEUE_LIMIT):
         bundle = fetch(run)
         if bundle:
             attempt = store.read_json(prefix + 'scheduler-attempt.json') or {}
+            current_commit = os.environ.get('GITHUB_SHA', '')
+            effective_commit = current_commit
+            if (cid == unfinished and attempt.get('cycle') == cid
+                    and attempt.get('processor_commit')):
+                # 中断起报续跑时会恢复开工提交，冷却期必须按该批实际运行的提交号判断。
+                effective_commit = processor_revision(store, cid, current_commit)
             if (attempt.get('cycle') == cid and now.timestamp() < attempt['retry_after']
-                    and backoff_applies(attempt, os.environ.get('GITHUB_SHA', ''))):
+                    and backoff_applies(attempt, effective_commit)):
                 larger_queue = queue_limit > attempt.get('queue_limit', DEFAULT_QUEUE_LIMIT)
                 if unfinished != cid or not larger_queue:
                     cooldown_cycle = cid

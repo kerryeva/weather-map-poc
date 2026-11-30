@@ -223,3 +223,25 @@ class AutomaticProduction(unittest.TestCase):
             git('checkout', rev1, '--', 'scripts', 'src', 'package.json', 'package-lock.json', 'requirements.txt')
             self.assertEqual((repo / 'src' / 'a.mjs').read_text(), 'export const v = 1;\n')
             self.assertFalse((repo / 'src' / 'b.mjs').exists())
+
+    def test_unfinished_cycle_cooldown_uses_resumed_processor_commit(self):
+        old_commit = 'a' * 40
+        new_commit = 'b' * 40
+        self.store.put(self.prefix + 'available.json', encoded({'run_id': self.run_id, 'complete': False}))
+        self.store.put(
+            self.prefix + 'runs/' + self.run_id + '/progress-p0.json',
+            encoded({'processor_commit': old_commit}),
+        )
+        self.store.put(
+            self.prefix + 'scheduler-attempt.json',
+            encoded({
+                'cycle': '2026111500',
+                'processor_commit': old_commit,
+                'retry_after': self.now.timestamp() + 3600,
+                'hours': 1,
+            }),
+        )
+        with unittest.mock.patch.dict('os.environ', {'GITHUB_SHA': new_commit}):
+            message, bundle = self.plan(lambda run: self.bundle if prod.cycle_id(run) == '2026111500' else None)
+            self.assertIsNone(bundle)
+            self.assertEqual(message, 'retry cooling down: 2026111500')
