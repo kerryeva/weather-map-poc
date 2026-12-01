@@ -1,8 +1,13 @@
 {
-  "recorded_at": "2026-11-15T06:50:22Z",
-  "window_start": "2026-11-08T06:50:20Z",
-  "scheduled_checks": 0,
-  "completed_success": 0,
+  "recorded_at": "2026-12-01T21:55:39Z",
+  "window_start": "2026-11-24T21:55:38Z",
+  "scheduled_checks": 19,
+  "completed_success": 19,
   "completed_failure": 0,
-  "latest_check": null
+  "latest_check": {
+    "conclusion": "success",
+    "created_at": "2026-12-01T10:08:55Z",
+    "html_url": "https://github.com/kerryeva/weather-map-poc/actions/runs/46623640904",
+    "status": "completed"
+  }
 }
