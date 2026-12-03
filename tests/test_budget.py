@@ -1,10 +1,11 @@
 """账户账期跨自然月时仍须失败关闭，不因每月1日清零。"""
-import json,sys,tempfile,unittest
+import json,os,subprocess,sys,tempfile,unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import DEFAULT,patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'scripts'))
 from storage import Publisher,LocalStore,PREFIX,METADATA_RESERVATION,SafetyStop,WriteUncertain,reserved_class_a
 
 class RollingBudget(unittest.TestCase):
@@ -47,7 +48,8 @@ class RollingBudget(unittest.TestCase):
  def test_normal_four_daily_runs_fit_conservative_35_day_budget(self):
   from datetime import date,timedelta
   # 一次准备和四个发布分片，容量按两批以上对象数估算，并含条件写入冲突预算。
-  per_run=sum(reserved_class_a(48,times,4000) for times in [9,9,9,9,6])
+  self.assertGreater(reserved_class_a(48,0,4000),0)
+  per_run=sum(reserved_class_a(48,times,4000) for times in [0,9,9,9,6])
   for i in range(40):
    for unused in range(4):self.publisher.reserve_operations((date(2026,11,14)+timedelta(days=i)).isoformat(),per_run)
   self.assertEqual(sum(self.ledger()['days'].values()),35*4*per_run)
@@ -106,5 +108,26 @@ class RollingBudget(unittest.TestCase):
     self.publisher.reserve_operations(day,250)
   self.assertEqual(send.call_count,1)
   self.assertEqual(self.ledger()['days'],{day:150})
+
+class PrepareOnlyBudget(unittest.TestCase):
+    def test_cli_reserves_only_preparation_in_local_ledger(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / 'bucket'
+            report = root / 'report.json'
+            result = subprocess.run(
+                [sys.executable, ROOT / 'scripts/batch.py', '--prepare-only', '--mode', 'local',
+                 '--model', 'IFS', '--shard', '0/4', '--metadata', ROOT / 'benchmarks/dual-20261114T00Z.json',
+                 '--work', root / 'work', '--output', output, '--report', report],
+                env={**os.environ, 'GITHUB_STEP_SUMMARY': str(root / 'summary.md')},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            prepared = json.loads(report.read_text())
+            self.assertEqual(prepared['status'], 'prepared')
+            self.assertEqual(len(prepared['plan']), 9)
+            ledger = json.loads((output / PREFIX / 'budgets/rolling-operations.json').read_text())
+            # 单页对象列表的准备任务只预留基础操作，即使分片计划含 9 个时次。
+            self.assertEqual(ledger['days'], {ledger['as_of']: reserved_class_a(48, 0, 0)})
 
 if __name__=='__main__':unittest.main()

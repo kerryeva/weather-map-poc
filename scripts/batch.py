@@ -385,7 +385,7 @@ def main():
                 if publisher.latest and publisher.latest['run']>report['run']:
                     raise SafetyStop('不允许以旧起报覆盖更新的完整资料')
                 # ListObjects 属于A类，不可把所有读取都算作B类。按可能的分页数保守预留。
-                reserved_a=reserved_class_a(len(definition['products']),len(plan),len(publisher.objects))
+                reserved_a=reserved_class_a(len(definition['products']),0 if args.prepare_only else len(plan),len(publisher.objects))
                 publisher.reserve_operations(datetime.now(UTC).date().isoformat(),reserved_a)
                 if args.skip_prepare:
                     # 旧批次只由 0 号分片清理；其余分片先等它写出准备标记，绝不删除他人成果。
