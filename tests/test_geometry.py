@@ -1,4 +1,4 @@
-import sys,unittest
+import json,subprocess,sys,tempfile,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from clean_tiles import clean_feature,decode_rings,clean_lines,exclusive_bands
@@ -49,4 +49,49 @@ class GeometryTests(unittest.TestCase):
   rings=[[[0,0],[30,0],[30,30],[0,30],[0,0]],[[0,10],[0,20],[10,20],[10,10],[0,10]]]
   fixed,_=clean_feature({'type':3,'geometry':rings,'tags':{}});g=decode_rings(fixed['geometry'])
   self.assertTrue(g.is_valid);self.assertFalse(g.covers(Point(5,15)));self.assertTrue(g.covers(Point(25,15)))
+
+ def test_clean_tiles_handles_extra_layer_with_empty_main_layer(self):
+  script=Path(__file__).resolve().parents[1]/'scripts'/'clean_tiles.py'
+  rows=[
+   {'z':0,'x':0,'y':0,'features':[],'extra':{'weather_fill':[
+    {'type':3,'geometry':[[[0,0],[20,0],[20,20],[0,20],[0,0]]],'tags':{'value':-68}},
+    {'type':3,'geometry':[[[10,0],[30,0],[30,20],[10,20],[10,0]]],'tags':{'value':-72}},
+   ]}},
+   {'z':1,'x':0,'y':0,'features':[{'type':2,'geometry':[[[1,2],[3,4]]],'tags':{'value':-68}}],'extra':{'weather_fill':[
+    {'type':3,'geometry':[[[2,3],[2,3],[2,3],[2,3]]],'tags':{'value':-68}},
+   ]}},
+  ]
+  with tempfile.TemporaryDirectory() as tmp:
+   src=Path(tmp)/'in.jsonl';dst=Path(tmp)/'out.jsonl'
+   src.write_text('\n'.join(json.dumps(r) for r in rows)+'\n')
+   subprocess.run([sys.executable,str(script),str(src),str(dst)],check=True)
+   out=[json.loads(line) for line in dst.read_text().splitlines()]
+   self.assertEqual(len(out),2)
+   self.assertEqual(out[0]['features'],[])
+   self.assertEqual(len(out[0]['extra']['weather_fill']),2)
+   self.assertEqual(out[1]['features'][0]['tags']['value'],-68)
+   self.assertNotIn('extra',out[1])
+
+ def test_pack_one_uses_explicit_layers_instead_of_residual_geojson_files(self):
+  import gzip, struct
+  pack_script=Path(__file__).resolve().parents[1]/'scripts'/'pack_one.py'
+  with tempfile.TemporaryDirectory() as tmp:
+   folder=Path(tmp)/'work'
+   tile_dir=folder/'tiles'/'0'/'0'
+   tile_dir.mkdir(parents=True)
+   (tile_dir/'0.mvt').write_bytes(gzip.compress(b''))
+   # 故意留一个残留的 product-fill.geojson，但显式传入仅含 weather
+   (folder/'product-fill.geojson').write_text('{"type":"FeatureCollection","features":[]}')
+   out_one=Path(tmp)/'one.pmtiles'
+   subprocess.run([sys.executable,str(pack_script),str(folder),str(out_one),'0','IFS','weather'],check=True,capture_output=True)
+   out_two=Path(tmp)/'two.pmtiles'
+   subprocess.run([sys.executable,str(pack_script),str(folder),str(out_two),'0','IFS','weather,weather_fill'],check=True,capture_output=True)
+   def read_meta(path):
+    with path.open('rb') as fh:
+     h=fh.read(127)
+     _, _, meta_off, meta_len = struct.unpack('<4Q', h[8:40])
+     fh.seek(meta_off)
+     return json.loads(gzip.decompress(fh.read(meta_len)))
+   self.assertEqual([l['id'] for l in read_meta(out_one)['vector_layers']],['weather'])
+   self.assertEqual([l['id'] for l in read_meta(out_two)['vector_layers']],['weather','weather_fill'])
 if __name__=='__main__':unittest.main()

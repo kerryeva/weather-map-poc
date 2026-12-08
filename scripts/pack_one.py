@@ -7,6 +7,17 @@ from pmtiles.reader import MmapSource,all_tiles
 
 folder=Path(sys.argv[1]);target=Path(sys.argv[2]);zoom=int(sys.argv[3])
 provider={'IFS':'ECMWF','GFS':'NOAA'}[sys.argv[4] if len(sys.argv)>4 else 'IFS']
+raw_layers=sys.argv[5] if len(sys.argv)>5 and sys.argv[5].strip() else 'weather'
+layer_names=[]
+for name in raw_layers.split(','):
+    item=name.strip()
+    if not item:continue
+    if item not in ('weather','weather_fill'):
+        raise ValueError(f'未知矢量图层：{item}')
+    if item not in layer_names:
+        layer_names.append(item)
+if not layer_names:
+    layer_names=['weather']
 entries=[]
 for path in (folder/'tiles').glob('*/*/*.mvt'):
     z,x,y=int(path.parent.parent.name),int(path.parent.name),int(path.stem)
@@ -16,11 +27,12 @@ if not entries:
 with write(str(target)) as writer:
     for tile_id,path in sorted(entries):
         writer.write_tile(tile_id,path.read_bytes())
+    vector_layers=[{'id':name,'fields':{'value':'Number','color':'String'},'minzoom':0,'maxzoom':zoom} for name in layer_names]
     writer.finalize({'tile_type':TileType.MVT,'tile_compression':Compression.GZIP,
         'min_lon_e7':-1800000000,'min_lat_e7':-850511288,'max_lon_e7':1800000000,
         'max_lat_e7':850511288,'center_zoom':2,'center_lon_e7':0,'center_lat_e7':0},
         {'attribution':f'Open-Meteo / {provider}, CC BY 4.0; derived contours and isobands',
-         'vector_layers':[{'id':'weather','fields':{'value':'Number','color':'String'},'minzoom':0,'maxzoom':zoom}]})
+         'vector_layers':vector_layers})
 count=0
 with target.open('rb') as stream:
     for (z,x,y),body in all_tiles(MmapSource(stream)):

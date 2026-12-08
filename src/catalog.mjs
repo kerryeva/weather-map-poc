@@ -3,10 +3,22 @@ import {dynamicScale,dynamicColor} from './dynamic-scales.mjs';
 export const GRID = {nx:1440, ny:721, lonMin:-180, latMin:-90, dx:.25, dy:.25};
 export const DOMAIN = 'ecmwf_ifs025';
 const bands = (breaks, colors) => ({breaks, colors});
+// 低温区四档填色（降序闭上界）：(-72,-68]、(-76,-72]、(-80,-76]、(-∞,-80]；高于首项透明。
+export const TEMP_COLD_FILL = {
+  breaks: [-68, -72, -76, -80],
+  colors: ['#d8cef5', '#b19be8', '#8768d6', '#5b38b5'],
+};
+export function coldFillColor(value, config = TEMP_COLD_FILL) {
+  if (!Number.isFinite(value) || value > config.breaks[0]) return null;
+  for (let i = config.breaks.length - 1; i >= 0; i--) {
+    if (value <= config.breaks[i]) return config.colors[i];
+  }
+  return null;
+}
 export const STYLES = {
   pressure:{interval:2.5, color:'#925c28'},
   height:{interval:40, color:'#925c28'},
-  temp:{interval:4, color:'#c43434'},
+  temp:{interval:4, color:'#c43434', coldFill:TEMP_COLD_FILL},
   wind:{},
   rh:bands([85,90,95,100], ['#b6dceb','#6bb2d2','#247eac']),
   dew:bands([0,2,4], ['#307fb2','#9ccfe2']),

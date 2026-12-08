@@ -1,9 +1,16 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {catalog,fieldsFor,colorFor,GRID} from '../src/catalog.mjs';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {gunzipSync} from 'node:zlib';
+import {VectorTile} from '@mapbox/vector-tile';
+import {PbfReader} from 'pbf';
+import {catalog,fieldsFor,colorFor,coldFillColor,TEMP_COLD_FILL,GRID} from '../src/catalog.mjs';
 import {dynamics,dewpointSpread,omega,derive} from '../src/fields.mjs';
-import {fillBands} from '../src/fill.mjs';
+import {fillBands,coldFillBands} from '../src/fill.mjs';
 import {lineContours} from '../src/lines.mjs';
+import {buildTiles} from '../src/tiles.mjs';
 
 test('临界值插值舍入成同一点时删除零长线，保留非零短线',()=>{
   const grid={nx:9,ny:9,lonMin:-87,latMin:-14,dx:.25,dy:.25};
@@ -114,4 +121,55 @@ test('温露差最小场值落在首档内部时不生成虚假阈值',()=>{
   assert.equal(geo.features.length,1);
   assert.equal(geo.features[0].properties.value,0);
   assert.equal(geo.features[0].properties.color,'#307fb2');
+});
+
+test('高空温度低温填色边界与四档渐变区域互斥且缺测不填',()=>{
+  assert.equal(coldFillColor(-67.999),null);
+  assert.equal(coldFillColor(NaN),null);
+  assert.equal(coldFillColor(-68),TEMP_COLD_FILL.colors[0]);
+  assert.equal(coldFillColor(-71.999),TEMP_COLD_FILL.colors[0]);
+  assert.equal(coldFillColor(-72),TEMP_COLD_FILL.colors[1]);
+  assert.equal(coldFillColor(-75.999),TEMP_COLD_FILL.colors[1]);
+  assert.equal(coldFillColor(-76),TEMP_COLD_FILL.colors[2]);
+  assert.equal(coldFillColor(-79.999),TEMP_COLD_FILL.colors[2]);
+  assert.equal(coldFillColor(-80),TEMP_COLD_FILL.colors[3]);
+  assert.equal(coldFillColor(-90),TEMP_COLD_FILL.colors[3]);
+
+  const grid={nx:8,ny:5,lonMin:-180,latMin:-90,dx:45,dy:45};
+  assert.equal(coldFillBands(new Float32Array(40).fill(-67),grid).features.length,0);
+  for(const [temp,expectedColor] of [[-68,TEMP_COLD_FILL.colors[0]],[-72,TEMP_COLD_FILL.colors[1]],[-76,TEMP_COLD_FILL.colors[2]],[-80,TEMP_COLD_FILL.colors[3]],[-85,TEMP_COLD_FILL.colors[3]]]){
+    const geo=coldFillBands(new Float32Array(40).fill(temp),grid);
+    assert.equal(geo.features.length,1);
+    assert.equal(geo.features[0].properties.color,expectedColor);
+  }
+
+  // 渐变场包含全部四档及高于 -68℃ 透明区，并夹带缺测
+  const gradGrid={nx:12,ny:6,lonMin:-180,latMin:-90,dx:30,dy:30};
+  const grad=new Float32Array(gradGrid.nx*gradGrid.ny);
+  const rowTemps=[-60,-69,-73,-77,-82,-85];
+  for(let y=0;y<gradGrid.ny;y++)for(let x=0;x<gradGrid.nx;x++)grad[y*gradGrid.nx+x]=rowTemps[y];
+  grad[5*gradGrid.nx+6]=NaN;
+  const geo=coldFillBands(grad,gradGrid);
+  assert.deepEqual(geo.features.map(f=>f.properties.color),TEMP_COLD_FILL.colors);
+});
+
+test('buildTiles 支持主等值线为空时保留 weather_fill 双图层编码与解码',async()=>{
+  const grid={nx:8,ny:5,lonMin:-180,latMin:-90,dx:45,dy:45};
+  const values=new Float32Array(40).fill(-75);
+  const lines=lineContours(values,grid,4);
+  assert.equal(lines.features.length,0);
+  const fill=coldFillBands(values,grid);
+  assert.equal(fill.features.length,1);
+  const folder=mkdtempSync(join(tmpdir(),'cold-tile-'));
+  try{
+    const res=await buildTiles(lines,folder,{maxzoom:1,extraLayers:{weather_fill:fill}});
+    assert.ok(res.tiles>=5);
+    assert.deepEqual(res.layers,['weather_fill']);
+    const vt=new VectorTile(new PbfReader(gunzipSync(readFileSync(join(folder,'tiles/0/0/0.mvt')))));
+    assert.equal(vt.layers.weather,undefined);
+    assert.ok(vt.layers.weather_fill?.length>0);
+    assert.equal(vt.layers.weather_fill.feature(0).properties.color,TEMP_COLD_FILL.colors[1]);
+  }finally{
+    rmSync(folder,{recursive:true,force:true});
+  }
 });

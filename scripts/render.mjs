@@ -8,7 +8,7 @@ import {derive} from '../src/fields.mjs';
 import {RAIN_TRACE_SIGMA} from '../src/rain.mjs';
 import {smoothField} from '../src/smoothing.mjs';
 import {lineContours} from '../src/lines.mjs';
-import {fillBands} from '../src/fill.mjs';
+import {fillBands,coldFillBands} from '../src/fill.mjs';
 import {buildTiles} from '../src/tiles.mjs';
 
 const config=JSON.parse(await readFile(process.argv[2],'utf8'));
@@ -56,11 +56,14 @@ for(const product of selected){
     if(!finite)throw Error('产品全场缺测：'+product.key);
     // 降水的 sigma 只描述最低色阶；高色阶格点保留原值。
     const sigma=product.kind==='line'?2:product.id==='rain'?RAIN_TRACE_SIGMA:product.id==='cape'?.5:2;
-    const geometryStart=performance.now();let geo,smoothingSeconds=0;
+    const geometryStart=performance.now();let geo,extraFillGeo,smoothingSeconds=0;
     if(product.kind==='line'){
       const smoothStart=performance.now(),smooth=smoothField(data,GRID,sigma);
       smoothingSeconds=(performance.now()-smoothStart)/1000;
       geo=lineContours(smooth,GRID,STYLES[product.id].interval);
+      if(STYLES[product.id].coldFill){
+        extraFillGeo=coldFillBands(smooth,GRID,{sigma:0,...STYLES[product.id].coldFill});
+      }
     }else geo=fillBands(product.id,data,GRID,{sigma,variant:product.variant,onSmoothing:value=>{smoothingSeconds=value;}});
     timings.smoothing_seconds=smoothingSeconds;
     timings.contour_geometry_seconds=(performance.now()-geometryStart)/1000-smoothingSeconds;
@@ -69,13 +72,24 @@ for(const product of selected){
     const sourceCheck=runPython('./clean_source.py',[folder+'/product.geojson']);
     if(geo.contour_cleanup)sourceCheck.generated_line_cleanup=geo.contour_cleanup;
     const checked=JSON.parse(await readFile(folder+'/product.geojson','utf8'));
+    let extraLayers;
+    if(extraFillGeo?.features.length){
+      await writeFile(folder+'/product-fill.geojson',JSON.stringify(extraFillGeo));
+      sourceCheck.cold_fill=runPython('./clean_source.py',[folder+'/product-fill.geojson']);
+      const checkedFill=JSON.parse(await readFile(folder+'/product-fill.geojson','utf8'));
+      const nonEmpty=checkedFill.features.filter(f=>f.geometry?.coordinates?.length);
+      if(nonEmpty.length){
+        checkedFill.features=nonEmpty;
+        extraLayers={weather_fill:checkedFill};
+      }else await rm(folder+'/product-fill.geojson');
+    }
     timings.source_geometry_validation_seconds=(performance.now()-sourceStart)/1000;
     const tileStart=performance.now();
-    const tiles=await buildTiles(checked,folder,{maxzoom,python});
+    const tiles=await buildTiles(checked,folder,{maxzoom,python,extraLayers});
     timings.tile_generation_and_validation_seconds=(performance.now()-tileStart)/1000;
     file=`${outputDir}/${product.key}.pmtiles`;
     const packStart=performance.now();
-    metrics={...runPython('./pack_one.py',[folder,file,String(maxzoom),config.model??'IFS']),finite,min,max,sigma,source_check:sourceCheck,tiles};
+    metrics={...runPython('./pack_one.py',[folder,file,String(maxzoom),config.model??'IFS',tiles.layers.join(',')]),finite,min,max,sigma,source_check:sourceCheck,tiles};
     timings.pmtiles_pack_and_verify_seconds=(performance.now()-packStart)/1000;
   }
   const used=process.cpuUsage(cpu);

@@ -93,23 +93,36 @@ def exclusive_bands(features):
  if sum(g.area for g in checked)-union_all(checked,grid_size=0).area>1e-6:raise ValueError('分级面仍有面积重叠')
  return result,overlap
 
+def clean_layer(raw_features,report):
+ features=[]
+ for feature in raw_features:
+  if feature['type']==2:
+   cleaned,collapsed=clean_lines(feature);report['collapsed_line_parts']+=collapsed
+   if cleaned['geometry']:features.append(cleaned)
+   continue
+  if feature['type']!=3:features.append(feature);continue
+  cleaned,metric=clean_feature(feature);report['features']+=1
+  for key in ('invalid_before','absolute_area_change','collapsed_to_empty','degenerate_rings_removed','orphan_holes_removed'):report[key]+=metric[key]
+  if cleaned['geometry']:features.append(cleaned)
+ features,overlap=exclusive_bands(features);report['overlap_tiles_fixed']+=int(overlap>0);report['overlap_area_before_partition']+=overlap
+ return features
+
 def main():
  start=time.process_time()
  source=Path(sys.argv[1]);dest=Path(sys.argv[2]);report={'method':'structure_precision_1_shared_noded_boundaries_nonzero_lines','features':0,'invalid_before':0,'invalid_after':0,'absolute_area_change':0,'collapsed_to_empty':0,'collapsed_line_parts':0,'degenerate_rings_removed':0,'orphan_holes_removed':0,'overlap_tiles_fixed':0,'overlap_area_before_partition':0,'area_note':'无效输入的 area 是代数值，变化量不能直接解释为实际面积损失；需源填色/瓦片独立抽样比较'}
  with source.open() as fi,dest.open('w') as fo:
   for line in fi:
-   tile=json.loads(line);features=[]
-   for feature in tile['features']:
-    if feature['type']==2:
-     cleaned,collapsed=clean_lines(feature);report['collapsed_line_parts']+=collapsed
-     if cleaned['geometry']:features.append(cleaned)
-     continue
-    if feature['type']!=3:features.append(feature);continue
-    cleaned,metric=clean_feature(feature);report['features']+=1
-    for key in ('invalid_before','absolute_area_change','collapsed_to_empty','degenerate_rings_removed','orphan_holes_removed'):report[key]+=metric[key]
-    if cleaned['geometry']:features.append(cleaned)
-   features,overlap=exclusive_bands(features);report['overlap_tiles_fixed']+=int(overlap>0);report['overlap_area_before_partition']+=overlap
-   tile['features']=features;fo.write(json.dumps(tile,separators=(',',':'))+'\n')
+   tile=json.loads(line)
+   tile['features']=clean_layer(tile.get('features',[]),report)
+   if 'extra' in tile:
+    cleaned_extra={}
+    for name,feats in tile['extra'].items():
+     cleaned=clean_layer(feats,report)
+     if cleaned:cleaned_extra[name]=cleaned
+    if cleaned_extra:tile['extra']=cleaned_extra
+    else:del tile['extra']
+   if tile['features'] or tile.get('extra'):
+    fo.write(json.dumps(tile,separators=(',',':'))+'\n')
  report['cpu_seconds']=time.process_time()-start;report['peak_rss_bytes']=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*(1 if sys.platform=='darwin' else 1024)
  dest.with_suffix('.metrics.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
 
