@@ -48,8 +48,8 @@ class RollingBudget(unittest.TestCase):
  def test_normal_four_daily_runs_fit_conservative_35_day_budget(self):
   from datetime import date,timedelta
   # 一次准备和四个发布分片，容量按两批以上对象数估算，并含条件写入冲突预算。
-  self.assertGreater(reserved_class_a(48,0,4000),0)
-  per_run=sum(reserved_class_a(48,times,4000) for times in [0,9,9,9,6])
+  self.assertGreater(reserved_class_a(52,0,4000),0)
+  per_run=sum(reserved_class_a(52,times,4000) for times in [0,9,9,9,6])
   for i in range(40):
    for unused in range(4):self.publisher.reserve_operations((date(2026,11,14)+timedelta(days=i)).isoformat(),per_run)
   self.assertEqual(sum(self.ledger()['days'].values()),35*4*per_run)
@@ -128,6 +128,6 @@ class PrepareOnlyBudget(unittest.TestCase):
             self.assertEqual(len(prepared['plan']), 9)
             ledger = json.loads((output / PREFIX / 'budgets/rolling-operations.json').read_text())
             # 单页对象列表的准备任务只预留基础操作，即使分片计划含 9 个时次。
-            self.assertEqual(ledger['days'], {ledger['as_of']: reserved_class_a(48, 0, 0)})
+            self.assertEqual(ledger['days'], {ledger['as_of']: reserved_class_a(52, 0, 0)})
 
 if __name__=='__main__':unittest.main()

@@ -25,12 +25,13 @@ test('临界值插值舍入成同一点时删除零长线，保留非零短线',
   }
 });
 
-test('IFS 48组合和43变量，仅提供相对涡度',()=>{
-  const products=catalog();assert.equal(products.length,48);
-  assert.equal(new Set(products.map(x=>x.key)).size,48);
+test('IFS 52组合和49变量，仅提供相对涡度，300/250hPa仅含温度和流场',()=>{
+  const products=catalog();assert.equal(products.length,52);
+  assert.equal(new Set(products.map(x=>x.key)).size,52);
   assert.equal(products.filter(x=>x.variant==='absolute').length,0);
-  assert.equal(fieldsFor('full').length,43);
+  assert.equal(fieldsFor('full').length,49);
   for(const level of [1000,925,850,700,500,200])assert.equal(products.filter(x=>x.level===level).length,7);
+  for(const level of [300,250])assert.deepEqual(products.filter(x=>x.level===level).map(x=>x.id),['wind','temp']);
   assert.deepEqual(catalog('500hpa').map(x=>x.key),['IFS-500-height-default']);
   assert.throws(()=>catalog('unknown'));
 });
@@ -62,9 +63,9 @@ test('风场压缩网格北至南，分量顺序u后v',()=>{
   const packed=derive({id:'wind'},[u,v]);assert.equal(packed.length,720*361*2);
   assert.equal(packed[0],720);assert.equal(packed[720*360],0);assert.equal(packed[720*361],5);
 });
-test('全部7个风场共用缺测拦截，不能把缺测伪造成零风',()=>{
+test('全部9个风场共用缺测拦截，不能把缺测伪造成零风',()=>{
   const u=new Float32Array(GRID.nx*GRID.ny).fill(3),v=new Float32Array(u.length).fill(4);
-  const products=catalog().filter(p=>p.kind==='wind');assert.equal(products.length,7);
+  const products=catalog().filter(p=>p.kind==='wind');assert.equal(products.length,9);
   for(const product of products){
     const packed=derive(product,[u,v]);assert.equal(packed[0],3);assert.equal(packed[720*361],4);
     u[0]=NaN;assert.throws(()=>derive(product,[u,v]),/风场存在缺测/);u[0]=3;

@@ -43,8 +43,8 @@ export function catalog(profile='full',model='IFS') {
   if (!['full','500hpa'].includes(profile)) throw Error('未知产品范围');
   if (!['IFS','GFS'].includes(model)) throw Error('未知预报模式');
   const result=[];
-  for (const level of ['surface',1000,925,850,700,500,200]) {
-    const ids=level==='surface' ? ['pressure','wind','temp','rh','rain','cape'] : ['height','wind','temp','dew','vort','div','vertical'];
+  for (const level of ['surface',1000,925,850,700,500,300,250,200]) {
+    const ids=level==='surface' ? ['pressure','wind','temp','rh','rain','cape'] : [300,250].includes(level) ? ['wind','temp'] : ['height','wind','temp','dew','vort','div','vertical'];
     for (const id of ids) {
       if (profile==='500hpa' && !(level===500 && id==='height')) continue;
       const suffix=level==='surface'?'2m':`${level}hPa`, wind=level==='surface'?'10m':suffix;

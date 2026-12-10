@@ -3,17 +3,17 @@ import assert from 'node:assert/strict';
 import {catalog,fieldSources} from '../src/catalog.mjs';
 import {regrid,GFS013_GRID} from '../src/regrid.mjs';
 
-test('双模式48产品与43字段，GFS地面5变量单独路由',()=>{
+test('双模式52产品与49字段，GFS地面5变量单独路由',()=>{
   for(const model of ['IFS','GFS']) {
     const products=catalog('full',model),fields=fieldSources('full',model);
-    assert.equal(products.length,48);assert.equal(fields.length,43);
+    assert.equal(products.length,52);assert.equal(fields.length,49);
     assert.ok(products.every(p=>p.key.startsWith(model+'-')));
-    assert.equal(new Set(products.map(p=>p.key)).size,48);
+    assert.equal(new Set(products.map(p=>p.key)).size,52);
     assert.deepEqual(catalog('500hpa',model).map(p=>p.key),[model+'-500-height-default']);
     if(model==='GFS') {
       assert.deepEqual(fields.filter(f=>f.domain==='ncep_gfs013').map(f=>f.variable).sort(),
         ['precipitation','relative_humidity_2m','temperature_2m','wind_u_component_10m','wind_v_component_10m']);
-      assert.equal(fields.filter(f=>f.domain==='ncep_gfs025').length,38);
+      assert.equal(fields.filter(f=>f.domain==='ncep_gfs025').length,44);
     }else assert.ok(fields.every(f=>f.domain==='ecmwf_ifs025'));
   }
   assert.throws(()=>catalog('full','other'));
