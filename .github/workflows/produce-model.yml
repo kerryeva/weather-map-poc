@@ -1,0 +1,222 @@
+name: Produce one forecast model
+on:
+  workflow_call:
+    inputs:
+      model: {type: string, required: true}
+      scope: {type: string, required: true}
+    secrets:
+      IFS_R2_ACCOUNT_ID: {required: true}
+      GFS_R2_ACCOUNT_ID: {required: true}
+      TARGET_BUCKET: {required: true}
+      TARGET_KEY: {required: true}
+      TARGET_SECRET: {required: true}
+permissions:
+  contents: read
+env:
+  MODEL: ${{ inputs.model }}
+  SCOPE: ${{ inputs.scope }}
+  POLYGON_CLIPPING_MAX_QUEUE_SIZE: '2000000'
+jobs:
+  prepare:
+    name: Prepare ${{ inputs.model }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      processor: ${{ steps.prepare.outputs.processor }}
+      shards: ${{ steps.prepare.outputs.shards }}
+      cycle: ${{ steps.inspect.outputs.cycle }}
+      retry_after: ${{ steps.prepare.outputs.retry_after }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with: {python-version: '3.12'}
+      - name: Install readiness checker
+        if: env.SCOPE != 'height'
+        run: python -m pip install --disable-pip-version-check requests==2.32.3 boto3==1.44.3
+      # The decision made before waiting for the lock may already be stale.
+      - name: Inspect the authoritative index after acquiring the model slot
+        id: inspect
+        if: env.SCOPE == 'auto'
+        env:
+          IFS_R2_ACCOUNT_ID: ${{ secrets.IFS_R2_ACCOUNT_ID }}
+          GFS_R2_ACCOUNT_ID: ${{ secrets.GFS_R2_ACCOUNT_ID }}
+          TARGET_BUCKET: ${{ secrets.TARGET_BUCKET }}
+          TARGET_KEY: ${{ secrets.TARGET_KEY }}
+          TARGET_SECRET: ${{ secrets.TARGET_SECRET }}
+        run: |
+          expected=$(node --input-type=module -e "import {windowFor} from './automation/scheduler/verified.mjs'; console.log(windowFor(process.env.MODEL,Date.now()).cycle)")
+          EXPECTED_CYCLE="$expected" python automation/production.py check
+      - id: prepare
+        env:
+          IFS_R2_ACCOUNT_ID: ${{ secrets.IFS_R2_ACCOUNT_ID }}
+          GFS_R2_ACCOUNT_ID: ${{ secrets.GFS_R2_ACCOUNT_ID }}
+          TARGET_BUCKET: ${{ secrets.TARGET_BUCKET }}
+          TARGET_KEY: ${{ secrets.TARGET_KEY }}
+          TARGET_SECRET: ${{ secrets.TARGET_SECRET }}
+          PUBLISH: ${{ steps.inspect.outputs.publish }}
+          PROCESSOR: ${{ steps.inspect.outputs.processor }}
+        shell: bash
+        run: |
+          case "$MODEL" in IFS|GFS) ;; *) exit 2 ;; esac
+          if [[ "$SCOPE" == auto && "$PUBLISH" != true ]]; then
+            echo 'shards=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          processor="$GITHUB_SHA"
+          if [[ "$SCOPE" == height ]]; then
+            echo 'shards=[0]' >> "$GITHUB_OUTPUT"
+          else
+            export "${MODEL}_R2_BUCKET=$TARGET_BUCKET" "${MODEL}_R2_ACCESS_KEY_ID=$TARGET_KEY" "${MODEL}_R2_SECRET_ACCESS_KEY=$TARGET_SECRET"
+            args=()
+            batch_script=scripts/batch.py
+            if [[ "$SCOPE" == auto ]]; then
+              processor="${PROCESSOR:-$GITHUB_SHA}"
+              if [[ "$processor" != "$GITHUB_SHA" ]]; then
+                git merge-base --is-ancestor "$processor" "$GITHUB_SHA"
+                stage="$RUNNER_TEMP/processor-$MODEL"
+                mkdir -p "$stage"
+                git archive "$processor" | tar -x -C "$stage"
+                batch_script="$stage/scripts/batch.py"
+              fi
+              args=(--metadata "$RUNNER_TEMP/scheduled-metadata.json")
+              PROCESSOR_COMMIT="$processor" python automation/production.py begin
+            elif [[ "$SCOPE" != full ]]; then
+              exit 2
+            fi
+            PROCESSOR_COMMIT="$processor" python "$batch_script" "${args[@]}" --model "$MODEL" --profile full --leads all --mode r2 \
+              --shard 0/4 --prepare-only --product-workers 4 --work "$RUNNER_TEMP/work" --report "$RUNNER_TEMP/report/run.json"
+            echo 'shards=[0,1,2,3]' >> "$GITHUB_OUTPUT"
+          fi
+          echo "processor=$processor" >> "$GITHUB_OUTPUT"
+      - name: Upload scheduled metadata
+        if: env.SCOPE == 'auto' && steps.inspect.outputs.publish == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: scheduled-metadata-${{ inputs.model }}
+          path: ${{ runner.temp }}/scheduled-metadata.json
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: >-
+      ${{ inputs.scope == 'auto' && format('Publish {0} {1} retry {2} shard {3}', inputs.model, needs.prepare.outputs.cycle, needs.prepare.outputs.retry_after, matrix.shard) || format('Manual {0} {1} shard {2}', inputs.model, inputs.scope, matrix.shard) }}
+    needs: prepare
+    if: needs.prepare.outputs.shards != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      SHARD: ${{ matrix.shard }}/4
+    concurrency:
+      group: auto-weather-${{ inputs.model }}-${{ matrix.shard }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Download scheduled metadata
+        if: env.SCOPE == 'auto'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: scheduled-metadata-${{ inputs.model }}
+          path: ${{ runner.temp }}
+      - name: Restore processor for an interrupted cycle
+        if: env.SCOPE == 'auto' && needs.prepare.outputs.processor != '' && needs.prepare.outputs.processor != github.sha
+        env:
+          REVISION: ${{ needs.prepare.outputs.processor }}
+        run: |
+          git merge-base --is-ancestor "$REVISION" "$GITHUB_SHA"
+          git rm -rf --ignore-unmatch scripts src
+          git checkout "$REVISION" -- scripts src package.json package-lock.json requirements.txt
+      - name: Install processor
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          python -m pip install --no-cache-dir -r requirements.txt
+      - name: Publish a shard to model's private R2 bucket
+        if: env.SCOPE == 'auto'
+        env:
+          IFS_R2_ACCOUNT_ID: ${{ secrets.IFS_R2_ACCOUNT_ID }}
+          GFS_R2_ACCOUNT_ID: ${{ secrets.GFS_R2_ACCOUNT_ID }}
+          TARGET_BUCKET: ${{ secrets.TARGET_BUCKET }}
+          TARGET_KEY: ${{ secrets.TARGET_KEY }}
+          TARGET_SECRET: ${{ secrets.TARGET_SECRET }}
+          PROCESSOR_COMMIT: ${{ needs.prepare.outputs.processor }}
+        shell: bash
+        run: |
+          export "${MODEL}_R2_BUCKET=$TARGET_BUCKET" "${MODEL}_R2_ACCESS_KEY_ID=$TARGET_KEY" "${MODEL}_R2_SECRET_ACCESS_KEY=$TARGET_SECRET"
+          python scripts/batch.py --metadata "$RUNNER_TEMP/scheduled-metadata.json" --shard "$SHARD" --skip-prepare \
+            --model "$MODEL" --profile full --leads all --mode r2 \
+            --product-workers 4 --work "$RUNNER_TEMP/work" --report "$RUNNER_TEMP/report/run.json"
+      - name: Publish selected products
+        if: env.SCOPE != 'auto'
+        env:
+          IFS_R2_ACCOUNT_ID: ${{ secrets.IFS_R2_ACCOUNT_ID }}
+          GFS_R2_ACCOUNT_ID: ${{ secrets.GFS_R2_ACCOUNT_ID }}
+          TARGET_BUCKET: ${{ secrets.TARGET_BUCKET }}
+          TARGET_KEY: ${{ secrets.TARGET_KEY }}
+          TARGET_SECRET: ${{ secrets.TARGET_SECRET }}
+          PROCESSOR_COMMIT: ${{ needs.prepare.outputs.processor }}
+        shell: bash
+        run: |
+          export "${MODEL}_R2_BUCKET=$TARGET_BUCKET" "${MODEL}_R2_ACCESS_KEY_ID=$TARGET_KEY" "${MODEL}_R2_SECRET_ACCESS_KEY=$TARGET_SECRET"
+          # full 走分片：没有 --shard 的话四个 job 会抢同一把全局租约，
+          # 只有一个能跑，而且要独自跑完 33 个时次（约 5.8 小时），必然撞上 5 小时上限。
+          shard_args=()
+          case "$SCOPE" in
+            height) profile=500hpa; leads=0 ;;
+            full) profile=full; leads=all; shard_args=(--shard "$SHARD" --skip-prepare) ;;
+            *) exit 2 ;;
+          esac
+          python scripts/batch.py --model "$MODEL" --profile "$profile" --leads "$leads" --mode r2 \
+            "${shard_args[@]}" --product-workers 4 --work "$RUNNER_TEMP/work" --report "$RUNNER_TEMP/report/run.json"
+
+  # The attempt may have been persisted before a prepare-only or upload error.
+  prepare_failed:
+    needs: prepare
+    if: failure() && needs.prepare.result == 'failure' && needs.prepare.outputs.retry_after != ''
+    name: Publish ${{ inputs.model }} ${{ needs.prepare.outputs.cycle }} retry ${{ needs.prepare.outputs.retry_after }} preparation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "Preparation interrupted after recording the retry deadline"
+
+  verify:
+    name: Verify ${{ inputs.model }} ${{ needs.prepare.outputs.cycle }}
+    needs: [prepare, publish]
+    if: >-
+      always() && !cancelled() && inputs.scope == 'auto' && needs.prepare.result == 'success' &&
+      needs.prepare.outputs.cycle != '' && (needs.publish.result == 'success' ||
+      (needs.publish.result == 'skipped' && needs.prepare.outputs.shards == '[]'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with: {python-version: '3.12'}
+      - run: python -m pip install --disable-pip-version-check requests==2.32.3 boto3==1.44.3
+      - name: Read back forecast indexes
+        id: result
+        env:
+          EXPECTED_CYCLE: ${{ needs.prepare.outputs.cycle }}
+          IFS_R2_ACCOUNT_ID: ${{ secrets.IFS_R2_ACCOUNT_ID }}
+          GFS_R2_ACCOUNT_ID: ${{ secrets.GFS_R2_ACCOUNT_ID }}
+          TARGET_BUCKET: ${{ secrets.TARGET_BUCKET }}
+          TARGET_KEY: ${{ secrets.TARGET_KEY }}
+          TARGET_SECRET: ${{ secrets.TARGET_SECRET }}
+        run: python automation/production.py verify
+      - name: All 33 leads verified
+        if: steps.result.outputs.confirmed == 'true'
+        run: echo "Complete forecast verified"

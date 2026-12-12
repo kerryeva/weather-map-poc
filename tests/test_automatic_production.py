@@ -1,3 +1,4 @@
+import re
 import sys
 import tempfile
 import unittest
@@ -169,16 +170,81 @@ class AutomaticProduction(unittest.TestCase):
         self.assertIn('2026111506', message)
 
     def test_workflow_propagates_checked_processor_to_prepare_and_shards(self):
-        workflow_path = ROOT / '.github' / 'workflows' / 'publish-models.yml'
-        workflow = workflow_path.read_text(encoding='utf-8')
-        self.assertIn('IFS_PROCESSOR: ${{ steps.ifs.outputs.processor }}', workflow)
-        self.assertIn('GFS_PROCESSOR: ${{ steps.gfs.outputs.processor }}', workflow)
-        self.assertIn('IFS_PROCESSOR: ${{ steps.prep.outputs.ifs_processor }}', workflow)
-        self.assertIn('GFS_PROCESSOR: ${{ steps.prep.outputs.gfs_processor }}', workflow)
+        workflow = (ROOT / '.github/workflows/produce-model.yml').read_text()
+        self.assertIn('PROCESSOR: ${{ steps.inspect.outputs.processor }}', workflow)
+        self.assertIn('processor: ${{ steps.prepare.outputs.processor }}', workflow)
         self.assertIn('git archive "$processor" | tar -x -C "$stage"', workflow)
-        self.assertIn("processor = os.environ.get(model + '_PROCESSOR') or os.environ['GITHUB_SHA']", workflow)
+        self.assertIn('REVISION: ${{ needs.prepare.outputs.processor }}', workflow)
+        self.assertIn('PROCESSOR_COMMIT: ${{ needs.prepare.outputs.processor }}', workflow)
         self.assertIn('git rm -rf --ignore-unmatch scripts src', workflow)
         self.assertIn('git checkout "$REVISION" -- scripts src package.json package-lock.json requirements.txt', workflow)
+        self.assertEqual(workflow.count('name: scheduled-metadata-${{ inputs.model }}'), 2)
+
+    def test_model_slot_spans_prepare_shards_and_readback(self):
+        caller = (ROOT / '.github/workflows/publish-models.yml').read_text()
+        workflow = (ROOT / '.github/workflows/produce-model.yml').read_text()
+        self.assertIn('group: forecast-publish-${{ matrix.model }}', caller)
+        self.assertIn('cancel-in-progress: false', caller)
+        self.assertIn('uses: ./.github/workflows/produce-model.yml', caller)
+        self.assertIn('model: ${{ matrix.model }}', caller)
+        self.assertIn('  workflow_call:', workflow)
+        self.assertNotIn('  schedule:', workflow)
+        self.assertIn('group: auto-weather-${{ inputs.model }}-${{ matrix.shard }}', workflow)
+        self.assertIn('cancel-in-progress: false', workflow)
+        self.assertIn('needs: [prepare, publish]', workflow)
+        self.assertIn("if: steps.result.outputs.confirmed == 'true'", workflow)
+        prepare_section = workflow.split('\n  prepare:\n', 1)[1].split('\n  publish:\n', 1)[0]
+        self.assertLess(prepare_section.index('production.py check'),prepare_section.index('production.py begin'))
+        match = re.search(r'^    timeout-minutes:\s*(\d+)\s*$', prepare_section, re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertGreater(int(match.group(1)), 0)
+        self.assertLess(int(match.group(1)), 55)
+
+    def test_readback_refuses_partial_or_mismatched_indexes(self):
+        times = [{'lead':lead} for lead in prod.LEADS]
+        manifest = {'run_id':self.run_id,'status':'complete','times':times}
+        available = {'run_id':self.run_id,'complete':True,'times':times}
+        keys = {'available.json':available,'latest.json':manifest,'runs/'+self.run_id+'/manifest.json':manifest}
+        for key, record in keys.items():
+            self.store.put(self.prefix+key, encoded(record))
+        def verified():
+            return prod.verified_cycle(self.store,self.run_id[:10])
+        self.assertTrue(verified())
+        self.assertFalse(prod.verified_cycle(self.store,'2026111506'))
+        for key, record in keys.items():
+            for change in [{'times':times[:-1]}, {'times':times[:-1]+times[:1]},
+                           {'run_id':self.run_id[:11]+'b'*12}]:
+                self.store.put(self.prefix+key,encoded({**record,**change}))
+                self.assertFalse(verified())
+            self.store.put(self.prefix+key,encoded(record))
+
+    def test_simultaneous_sources_recheck_after_model_slot(self):
+        from threading import Barrier, Lock
+        from concurrent.futures import ThreadPoolExecutor
+        # Model the two GitHub callers released together, with the actual selector,
+        # store, completion receipt and readback inside the model concurrency slot.
+        Publisher(self.store)
+        at = self.now.replace(hour=5)
+        rendezvous, slot = Barrier(2), Lock()
+        calls = []
+        def produce(source):
+            rendezvous.wait(timeout=5)
+            with slot:
+                _, bundle = prod.select_job(self.store,'IFS',at,lambda _: self.bundle)
+                if bundle is None:
+                    return 'current'
+                calls.append(source)
+                times=[{'lead':lead} for lead in prod.LEADS]
+                manifest={'run_id':self.run_id,'status':'complete','times':times}
+                for key, data in [('available.json',{'run_id':self.run_id,'complete':True,'times':times}),
+                                  ('latest.json',manifest),('runs/'+self.run_id+'/manifest.json',manifest),
+                                  ('scheduler-complete.json',{'run_id':self.run_id})]:
+                    self.store.put(self.prefix+key,encoded(data))
+                self.assertTrue(prod.verified_cycle(self.store, self.run_id[:10]))
+                return 'published'
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(produce,['dispatch','schedule']),['published','current'])
+        self.assertEqual(len(calls),1)
 
     def test_mid_cycle_commit_switch_prepare_and_shard_restore_identical_tree(self):
         import subprocess, tempfile
@@ -245,3 +311,44 @@ class AutomaticProduction(unittest.TestCase):
             message, bundle = self.plan(lambda run: self.bundle if prod.cycle_id(run) == '2026111500' else None)
             self.assertIsNone(bundle)
             self.assertEqual(message, 'retry cooling down: 2026111500')
+
+    def run_scheduler_phase(self, phase, expected):
+        output = Path(self.temp.name) / 'action-output'
+        output.write_text('')
+        with (unittest.mock.patch.dict(prod.os.environ, MODEL='IFS', EXPECTED_CYCLE=expected,
+                TARGET_BUCKET='fake', TARGET_KEY='fake', TARGET_SECRET='fake', PROCESSOR_COMMIT='a'*40,
+                RUNNER_TEMP=self.temp.name, GITHUB_OUTPUT=str(output),
+                GITHUB_STEP_SUMMARY=str(output.with_suffix('.md'))),
+              unittest.mock.patch.object(prod, 'model_store', return_value=self.store),
+              unittest.mock.patch.object(prod, 'upgrade_four_day_policy'),
+              unittest.mock.patch.object(prod, 'definition', return_value={}),
+              unittest.mock.patch.object(prod, 'select_job', return_value=('no newer complete source', None)),
+              unittest.mock.patch.object(sys, 'argv', ['production.py', phase])):
+            prod.main()
+        return dict(line.split('=',1) for line in output.read_text().splitlines())
+
+    def test_noop_can_recover_a_lost_verification_but_never_a_partial_cycle(self):
+        cycle = self.run_id[:10]
+        row = dict(run_id=self.run_id, status='complete', times=[dict(lead=h) for h in prod.LEADS])
+        self.store.put(self.prefix+'available.json', encoded(dict(row, complete=True)))
+        self.store.put(self.prefix+'latest.json', encoded(row))
+        self.assertNotIn('cycle', self.run_scheduler_phase('check', cycle))
+        self.store.put(self.prefix+'runs/'+self.run_id+'/manifest.json', encoded(row))
+        writes = self.store.requests['put']
+        self.assertNotIn('cycle', self.run_scheduler_phase('check', '2026111506'))
+        check = self.run_scheduler_phase('check', cycle)
+        self.assertEqual(check['publish'], 'false')
+        self.assertEqual(check['cycle'], cycle)
+        self.assertEqual(self.run_scheduler_phase('verify', cycle)['confirmed'], 'true')
+        self.store.put(self.prefix+'latest.json', encoded(dict(row, times=row['times'][:-1])))
+        self.assertEqual(self.run_scheduler_phase('verify', cycle)['confirmed'], 'false')
+        self.assertEqual(self.store.requests['put'], writes+1)
+
+    def test_retry_deadline_output_matches_authoritative_attempt(self):
+        (Path(self.temp.name)/'scheduled-metadata.json').write_text(
+            '{"ecmwf_ifs025":{"reference_time":"2026-11-15T00:00Z"}}')
+        for delay in (1,2):
+            out = self.run_scheduler_phase('begin', self.run_id[:10])
+            attempt = self.store.read_json(self.prefix+'scheduler-attempt.json')
+            self.assertEqual(attempt['hours'], delay)
+            self.assertEqual(int(out['retry_after']), attempt['retry_after'])

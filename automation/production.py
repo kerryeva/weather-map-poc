@@ -1,6 +1,7 @@
 """00/06/12/18 UTC 自动生产入口。仅在需要制图时让工作流安装完整依赖。"""
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -225,15 +226,40 @@ def processor_revision(store, cycle, current):
     return revision
 
 
+def verified_cycle(store, cycle):
+    """A green matrix alone does not mean all 33 leads were published."""
+    if not re.fullmatch(r'[0-9]{10}', cycle):
+        raise SafetyStop('核验起报格式异常')
+    prefix = store.prefix
+    available = store.read_json(prefix + 'available.json') or {}
+    run_id = available.get('run_id', '')
+    if not available.get('complete') or not RUN_ID.fullmatch(run_id) or run_id[:10] != cycle:
+        return False
+    latest = store.read_json(prefix + 'latest.json') or {}
+    manifest = store.read_json(prefix + 'runs/' + run_id + '/manifest.json') or {}
+    if any(row.get('run_id') != run_id or row.get('status') != 'complete'
+           for row in (latest, manifest)):
+        return False
+    return all(sorted(t['lead'] for t in row.get('times', [])) == LEADS
+               for row in (available, latest, manifest))
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('phase', choices=['check', 'begin'])
+    parser.add_argument('phase', choices=['check', 'begin', 'verify'])
     args = parser.parse_args()
     model = os.environ['MODEL']
     key = model + '_R2_'
     for suffix, env in [('BUCKET','TARGET_BUCKET'), ('ACCESS_KEY_ID','TARGET_KEY'), ('SECRET_ACCESS_KEY','TARGET_SECRET')]:
         os.environ[key + suffix] = os.environ[env]
     store = model_store(model, 'weather-v1/' + model.lower() + '/full/')
+    if args.phase == 'verify':
+        confirmed = verified_cycle(store, os.environ['EXPECTED_CYCLE'])
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            print('confirmed=' + ('true' if confirmed else 'false'), file=out)
+        if not confirmed:
+            print('::warning::尚未确认整批发布，将按原有策略续跑')
+        return
     path = Path(os.environ['RUNNER_TEMP']) / 'scheduled-metadata.json'
     now = datetime.now(UTC)
     queue_limit = int(os.environ.get('POLYGON_CLIPPING_MAX_QUEUE_SIZE', DEFAULT_QUEUE_LIMIT))
@@ -242,13 +268,19 @@ def main():
         attempt_key = store.prefix + 'scheduler-attempt.json'
         previous = store.read_json(attempt_key) or {}
         delay = retry_delay(previous, cycle_id(run), os.environ['PROCESSOR_COMMIT'])
-        store.put(attempt_key, encoded({'cycle':cycle_id(run),'processor_commit':os.environ['PROCESSOR_COMMIT'],'hours':delay,'queue_limit':queue_limit,'retry_after':now.timestamp()+delay*3600}))
+        retry_after = math.ceil(now.timestamp() + delay * 3600)
+        store.put(attempt_key, encoded({'cycle':cycle_id(run), 'processor_commit':os.environ['PROCESSOR_COMMIT'],
+                                       'hours':delay, 'queue_limit':queue_limit, 'retry_after':retry_after}))
+        if os.getenv('GITHUB_OUTPUT'):
+            with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+                print('retry_after=' + str(retry_after), file=out)
         return
     upgrade_four_day_policy(store)
     spec = definition(model, 'full')
     with requests.Session() as session:
         message, bundle = select_job(store, model, now, lambda run: read_cycle(spec, run, session), queue_limit)
     revision = ''
+    expected = os.getenv('EXPECTED_CYCLE')
     if bundle:
         run = stamp(next(iter(bundle.values()))['reference_time'])
         revision = processor_revision(store, cycle_id(run), os.environ['GITHUB_SHA'])
@@ -257,6 +289,12 @@ def main():
     with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
         print('publish=' + ('true' if bundle else 'false'), file=out)
         print('processor=' + revision, file=out)
+        if bundle:
+            print('cycle=' + cycle_id(run), file=out)
+        elif expected and verified_cycle(store, expected):
+            # Recover a missed confirmation without scheduling any shards.
+            # The independent verify job must still read all three indexes again.
+            print('cycle=' + expected, file=out)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
         print(f'{model} — {message}', file=out)
 
