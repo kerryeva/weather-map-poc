@@ -22,10 +22,12 @@ export async function outstanding(at, cache) {
 }
 
 const FAILURE = new Set(['failure','timed_out']);
+const ACTIVE = new Set(['queued','in_progress','waiting','pending','requested']);
 const HALF_HOUR = HOUR/2;
 const PUBLISH = /(?:^| \/ )Publish (IFS|GFS) (\d{10}) retry (\d{10}) (preparation|shard [0-3])$/;
 const VERIFY = /(?:^| \/ )Verify (IFS|GFS) (\d{10})$/;
 const PREPARE = /(?:^| \/ )(?:Prepare (IFS|GFS)|produce \((IFS|GFS)\) \/ prepare)$/;
+const MODEL_JOB = /^(?:produce \((IFS|GFS)\) \/ |(?:Prepare|Publish|Manual|Verify) (IFS|GFS)\b)/;
 
 // An install/checkout failure has no R2 retry marker. Attribute it to the
 // producing model. A failed plan before the matrix split affects both.
@@ -55,12 +57,12 @@ function infrastructureFailures(run,jobs,windows) {
 // A successful run can be a no-op. Only a successful readback step counts.
 // A completed verification also counts while the sibling model is running.
 export async function unverified(at, pending, runs, getJobs, cache,
-    {retryAfter=new Map(), retryRuns=new Map(), checkedAt=new Map(), maxQueries=100, headSha}={}) {
+    {retryAfter=new Map(), retryRuns=new Map(), checkedAt=new Map(), active=null, maxQueries=100, headSha}={}) {
   const left = new Set(pending);
   const windows = new Map(pending.map(model=>[model,windowFor(model,at)]));
   const candidates = runs.filter(r=>r.head_branch==='main' &&
     ['workflow_dispatch','schedule','push'].includes(r.event) && Number.isSafeInteger(r.id) &&
-    (r.status==='in_progress' || (r.status==='completed' &&
+    (r.status==='in_progress' || (active && ACTIVE.has(r.status)) || (r.status==='completed' &&
        ['success','failure','timed_out','cancelled'].includes(r.conclusion))))
     .sort((a,b)=>ended(b)-ended(a));
   function checked(model,run) {
@@ -89,18 +91,36 @@ export async function unverified(at, pending, runs, getJobs, cache,
     queries++;
     const {jobs}=await getJobs(r.id);
     if (!Array.isArray(jobs)) throw Error('Invalid jobs response');
-    // Read proofs first so their effect never depends on GitHub's job order.
-    for (const job of jobs) {
-      const proof=VERIFY.exec(job.name);
-      if (!proof || !left.has(proof[1]) || proof[2]!==windows.get(proof[1]).cycle ||
-          job.conclusion!=='success' ||
-          !job.steps?.some(s=>s.name==='All 33 leads verified' && s.conclusion==='success')) continue;
-      const model=proof[1], w=windows.get(model);
-      misses.delete(model);
-      left.delete(model);
-      retryAfter.delete(model);
-      retryRuns.delete(model);
-      await cache?.save(w.key,at,w.until);
+    const live = ACTIVE.has(r.status);
+    if (r.status==='in_progress' || r.status==='completed') {
+      // Read proofs first so their effect never depends on GitHub's job order.
+      for (const job of jobs) {
+        const proof=VERIFY.exec(job.name);
+        if (!proof || !left.has(proof[1]) || proof[2]!==windows.get(proof[1]).cycle ||
+            job.conclusion!=='success' ||
+            !job.steps?.some(s=>s.name==='All 33 leads verified' && s.conclusion==='success')) continue;
+        const model=proof[1], w=windows.get(model);
+        misses.delete(model);
+        left.delete(model);
+        retryAfter.delete(model);
+        retryRuns.delete(model);
+        active?.delete(model);
+        await cache?.save(w.key,at,w.until);
+      }
+    }
+    if (active && live) {
+      // 只统计其他活跃运行里尚未结束的同模式作业；能识别起报时次时仅跳过同起报，避免上一轮延迟拖慢新起报接力。
+      for (const job of jobs) {
+        const running=MODEL_JOB.exec(job.name);
+        if (!running || !ACTIVE.has(job.status) || job.conclusion) continue;
+        const model=running[1]||running[2];
+        if (!left.has(model)) continue;
+        const cycle=(PUBLISH.exec(job.name)||VERIFY.exec(job.name))?.[2];
+        if (cycle && cycle!==windows.get(model).cycle) continue;
+        active.add(model);
+      }
+      // 尚未真正启动的 queued/waiting 运行只识别占位，不读取核验或失败冷却记录。
+      if (r.status!=='in_progress') continue;
     }
     const sameRevision=!headSha || !r.head_sha || headSha===r.head_sha;
     const failures=infrastructureFailures(r,jobs,windows);

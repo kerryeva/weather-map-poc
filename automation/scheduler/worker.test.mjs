@@ -474,3 +474,121 @@ test('旧起报失败不得冻结当前起报，长任务按各自失败时间�
     assert.deepEqual([...retryAfter],expected);
   }
 });
+
+import {planModels} from './gate.mjs';
+
+function gateGithub(rows) {
+  const queried = [];
+  const github = async url => {
+    queried.push(url);
+    const id = /\/runs\/(\d+)\/jobs\?/.exec(url)?.[1];
+    if (id) return {jobs: rows.find(([r]) => r.id === Number(id))?.[1] || []};
+    return {workflow_runs: rows.map(([r]) => r)};
+  };
+  return {github, queried};
+}
+
+test('gate 跳过已在其他运行中制图的模式，但不阻断另一模式独立启动', async () => {
+  const runningGfs = {...verificationRun, id: 759, status: 'in_progress', conclusion: null, created_at: isoAt(-25), updated_at: isoAt(-24)};
+  const selfRun = {...verificationRun, id: 760, event: 'schedule', status: 'in_progress', conclusion: null, created_at: isoAt(0), updated_at: isoAt(0)};
+  const verifiedIfs = {...verificationRun, id: 758, status: 'completed', conclusion: 'success', created_at: isoAt(-180), updated_at: isoAt(-90)};
+  const gfsShards = [
+    {name: 'plan', status: 'completed', conclusion: 'success'},
+    {name: 'produce (GFS) / Prepare GFS', status: 'completed', conclusion: 'success'},
+    {name: 'produce (GFS) / Publish GFS 2026111506 retry 1797139578 shard 0', status: 'in_progress', conclusion: null}
+  ];
+
+  // 复现 #759+#760：IFS 已核验、GFS 正在分片制图 -> 返回空列表，且不重复查询当前运行自身。
+  const bothDone = gateGithub([
+    [selfRun, [{name: 'plan', status: 'in_progress', conclusion: null}]],
+    [runningGfs, gfsShards],
+    [verifiedIfs, [proof('IFS')]]
+  ]);
+  const env = {SCOPE: 'auto', GITHUB_EVENT_NAME: 'schedule', GITHUB_RUN_ID: '760', GITHUB_SHA: 'sha1'};
+  assert.deepEqual(await planModels(env, bothDone.github, tick), []);
+  assert.ok(!bothDone.queried.some(u => u.includes('/runs/760/jobs')));
+
+  // GFS 正在制图但 IFS 尚未完成 -> 只跳过 GFS，仍允许 IFS 启动。
+  const ifsPending = gateGithub([
+    [selfRun, [{name: 'plan', status: 'in_progress', conclusion: null}]],
+    [runningGfs, gfsShards]
+  ]);
+  assert.deepEqual(await planModels(env, ifsPending.github, tick), ['IFS']);
+});
+
+test('gate 不因仅在 plan 阶段或已结束的同模式作业而误跳过，且识别排队占位', async () => {
+  const env = {SCOPE: 'auto', GITHUB_EVENT_NAME: 'schedule', GITHUB_RUN_ID: '761', GITHUB_SHA: 'sha1'};
+
+  // 另一个运行仍在 plan 阶段（尚未进入 produce），不能互相跳过。
+  const race = gateGithub([
+    [{...verificationRun, id: 759, status: 'in_progress', conclusion: null}, [{name: 'plan', status: 'in_progress', conclusion: null}]]
+  ]);
+  assert.deepEqual(await planModels(env, race.github, tick), ['IFS', 'GFS']);
+
+  // 另一个运行里 GFS 已结束（如失败且冷却已过）而 IFS 仍在跑 -> 只跳过 IFS，不误拦 GFS。
+  const mixed = gateGithub([
+    [{...verificationRun, id: 759, status: 'in_progress', conclusion: null}, [
+      {name: 'produce (GFS) / Prepare GFS', status: 'completed', conclusion: 'failure'},
+      {name: 'produce (IFS) / Publish IFS 2026111506 retry 1797139578 shard 1', status: 'in_progress', conclusion: null}
+    ]]
+  ]);
+  assert.deepEqual(await planModels(env, mixed.github, tick), ['GFS']);
+
+  // 另一个运行处于 waiting 状态且已在排队等待 GFS 锁 -> 跳过 GFS，且绝不采信 waiting 运行的核验标记。
+  const queued = gateGithub([
+    [{...verificationRun, id: 760, status: 'waiting', conclusion: null}, [
+      {name: 'produce (GFS) / Prepare GFS', status: 'waiting', conclusion: null},
+      proof('IFS')
+    ]]
+  ]);
+  assert.deepEqual(await planModels(env, queued.github, tick), ['IFS']);
+
+  // 手动 full 或 push 事件保持全量检查，不走自动跳过。
+  assert.deepEqual(await planModels({...env, SCOPE: 'full'}, () => assert.fail(), tick), ['IFS', 'GFS']);
+  assert.deepEqual(await planModels({...env, GITHUB_EVENT_NAME: 'push'}, () => assert.fail(), tick), ['IFS', 'GFS']);
+});
+
+test('gate 区分跨起报运行：旧起报延迟时允许新起报排队接力，但保留已有排队占位保护', async () => {
+  const env = {SCOPE: 'auto', GITHUB_EVENT_NAME: 'schedule', GITHUB_RUN_ID: '762', GITHUB_SHA: 'sha1'};
+  const ifsDone = [{...verificationRun, id: 758, status: 'completed', conclusion: 'success'}, [proof('IFS')]];
+  const running = job => [{...verificationRun, id: 759, status: 'in_progress', conclusion: null}, [job]];
+
+  // tick 对应当前应生产 GFS 2026111506：
+  // 1) 同起报制图/核验 -> 跳过 GFS
+  for (const name of [
+    'produce (GFS) / Publish GFS 2026111506 retry 1797139578 shard 0',
+    'produce (GFS) / Verify GFS 2026111506'
+  ]) {
+    const f = gateGithub([running({name, status: 'in_progress', conclusion: null}), ifsDone]);
+    assert.deepEqual(await planModels(env, f.github, tick), [], name);
+  }
+
+  // 2) 上一轮 00Z 制图/核验跨入 06Z 窗口 -> 允许 06Z 进入并发队列接力
+  for (const name of [
+    'produce (GFS) / Publish GFS 2026111500 retry 1797139578 shard 0',
+    'produce (GFS) / Verify GFS 2026111500'
+  ]) {
+    const f = gateGithub([running({name, status: 'in_progress', conclusion: null}), ifsDone]);
+    assert.deepEqual(await planModels(env, f.github, tick), ['GFS'], name);
+  }
+
+  // 3) 无法识别起报时次的手动生产或 Prepare -> 保守跳过
+  for (const name of [
+    'produce (GFS) / Manual GFS height shard 0',
+    'produce (GFS) / Prepare GFS'
+  ]) {
+    const f = gateGithub([running({name, status: 'in_progress', conclusion: null}), ifsDone]);
+    assert.deepEqual(await planModels(env, f.github, tick), [], name);
+  }
+
+  // 4) 旧起报 00Z 仍在跑且已有 #760 在排队等锁 -> 后来的 #762 识别 Prepare 占位并跳过，不会顶掉 #760
+  const queuedRelay = gateGithub([
+    [{...verificationRun, id: 760, status: 'in_progress', conclusion: null}, [
+      {name: 'plan', status: 'completed', conclusion: 'success'},
+      {name: 'produce (GFS) / Prepare GFS', status: 'waiting', conclusion: null}
+    ]],
+    running({name: 'produce (GFS) / Publish GFS 2026111500 retry 1797139578 shard 0', status: 'in_progress', conclusion: null}),
+    ifsDone
+  ]);
+  assert.deepEqual(await planModels(env, queuedRelay.github, tick), []);
+});
