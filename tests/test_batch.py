@@ -1,4 +1,6 @@
-import json,os,sys,tempfile,time,unittest
+import json,os,subprocess,sys,tempfile,time,unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -208,6 +210,107 @@ class StopReason(unittest.TestCase):
     def test_summary_is_silently_skipped_without_env(self):
         with patch.dict(os.environ,{},clear=True):step_summary(['x'])
 
+class BatchProgressTest(unittest.TestCase):
+    def test_local_publish_logs_reuse_without_downloading(self):
+        root=batch_module.ROOT
+        with tempfile.TemporaryDirectory() as tmp:
+            report=Path(tmp)/'run.json'
+            store=LocalStore(Path(tmp)/'store',prefix='weather-v1/gfs/preview/')
+            command=[sys.executable,root/'scripts/batch.py','--model','GFS','--profile','500hpa','--leads','0',
+                '--metadata',root/'benchmarks/dual-20261114T00Z.json','--mode','local','--output',store.root,
+                '--work',Path(tmp)/'work','--report',report]
+            env={**os.environ,'GITHUB_STEP_SUMMARY':str(Path(tmp)/'summary')}
+            subprocess.check_output([*command,'--prepare-only'],env=env)
+            prepared=json.loads(report.read_text())
+            prefix=store.prefix+f"runs/{prepared['run_id']}/F000/"
+            key=prefix+'height.pmtiles'
+            md5=store.put(key,b'tile')
+            product=prepared['processing']['products'][0]
+            store.put(prefix+'manifest.json',encoded({
+                'lead':0,'valid':prepared['plan'][0]['valid'],'product_bytes':4,
+                'processing_sha256':prepared['processing_sha256'],
+                'products':[{'key':product['key'],'object_key':key,'status':'verified','bytes':4,'md5':md5}]}))
+            logs=subprocess.check_output(command,env=env,text=True)
+            self.assertIn('F000 已复用｜完成 1/1｜复用 1｜新生成 0｜剩余 0',logs)
+            self.assertNotIn('F000 下载',logs)
+            self.assertTrue(store.read_json(store.prefix+'available.json')['complete'])
+
+    def test_progress_counts_mixed_reused_and_new_times(self):
+        report={'plan':[0,3,6],'times':[{'lead':0,'resumed':True},{'lead':6}]}
+        with redirect_stdout(StringIO()) as output:
+            progress=batch_module.BatchProgress('GFS','0/4',report)
+            progress.stage('重试',3)
+            report['times'].append({'lead':3})
+        self.assertIn('[GFS 分片 0/4] F003 重试｜完成 2/3｜复用 1｜新生成 1｜剩余 1',output.getvalue())
+        self.assertEqual(progress.counts(),'完成 3/3｜复用 1｜新生成 2｜剩余 0')
+
+    def test_retry_logs_recovery_and_remaining_failure(self):
+        # 跳过真实下载和制图，走完整的阶段重试、批末补跑和汇总流程。
+        attempts={0:0,3:0}
+        def render(command,monitor,log,timeout,label):
+            job=json.loads(Path(command[-1]).read_text())
+            lead=job['lead']
+            attempts[lead]+=1
+            clock.return_value+=2 if lead==0 else 3
+            if lead==3 or attempts[lead]<4:
+                raise StageFailure(label+'退出码 1')
+            output=Path(job['outputDir'])
+            output.mkdir()
+            tile=output/'height.pmtiles'
+            tile.write_bytes(b'tile')
+            product={'key':'GFS-500-height-default','status':'verified','file':str(tile),
+                'bytes':4,'sha256':batch_module.digests(tile)[0]}
+            (output/'products.json').write_text(json.dumps([product]))
+            return 2
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
+            report=Path(tmp)/'run.json'
+            summary=Path(tmp)/'summary'
+            args=['batch.py','--model','GFS','--profile','500hpa','--leads','0,3',
+                '--metadata',str(batch_module.ROOT/'benchmarks/dual-20261114T00Z.json'),
+                '--work',tmp+'/work','--report',str(report)]
+            with patch.object(sys,'argv',args), patch.dict(os.environ,{'GITHUB_STEP_SUMMARY':str(summary)}), \
+                 patch('batch.time.monotonic',return_value=time.monotonic()) as clock, \
+                 patch('batch.prepare_fields',return_value=([{'download_seconds':0}],[],0,0)), \
+                 patch('batch.execute',render):
+                batch_module.main()
+            logs=output.getvalue()
+            self.assertIn('F000 本次处理失败，清理临时文件｜完成 0/2',logs)
+            self.assertIn('F000 渲染（第2次）',logs)
+            self.assertIn('"lead": 0, "status": "recovered"',logs)
+            self.assertIn('渲染 4.0s',logs)
+            self.assertIn('本轮用时 4.0s',logs)
+            self.assertIn('F000 补跑成功｜首次 4.0s｜补跑 4.0s｜累计 8.0s',logs)
+            self.assertIn('F003 补跑失败｜首次 6.0s｜补跑 6.0s｜累计 12.0s',logs)
+            timings=json.loads(report.read_text())['times'][0]['timings']
+            self.assertEqual(timings['render_seconds'],4)
+            self.assertEqual(timings['time_total_seconds'],4)
+            self.assertIn('完成 1/2｜复用 0｜新生成 1｜剩余 1',summary.read_text())
+            self.assertIn('跳过：F003',summary.read_text())
+
+    def test_heartbeat_reports_current_stage_once_per_minute(self):
+        report={'plan':[0],'times':[],'current_lead':0}
+        with tempfile.TemporaryDirectory() as work, redirect_stdout(StringIO()) as output:
+            with patch('batch.time.monotonic',return_value=100) as clock:
+                progress=batch_module.BatchProgress('IFS','0/4',report)
+                monitor=batch_module.DiskMonitor(work,progress=progress)
+                clock.return_value=110
+                monitor.stage('渲染')
+                clock.return_value=159
+                monitor.sample()
+                self.assertNotIn('心跳',output.getvalue())
+                clock.return_value=160
+                monitor.sample()
+                self.assertNotIn('心跳',output.getvalue())
+                # 加速后台线程的两次采样，主线程也在同一分钟内主动采样。
+                with patch.object(monitor.done,'wait',side_effect=[False,False,True]):
+                    with monitor:
+                        monitor.sample()
+                        monitor.thread.join()
+        self.assertEqual(output.getvalue().count('心跳'),1)
+        self.assertIn('心跳｜F000 渲染 已用 50 秒｜完成 0/1',output.getvalue())
+        self.assertIn('磁盘可用',output.getvalue())
+
 class ShardBudget(unittest.TestCase):
     def test_all_shards_together_stay_below_the_ceiling(self):
         for shards in (1,2,4,8):
@@ -363,10 +466,6 @@ class StageBudgets(unittest.TestCase):
     """单时次阶段超时：先按 1.5 倍预算重试一次，仍超时只跳过这个时次。"""
     def setUp(self):
         self.budgets=[];self.resets=[];self.monitor=Mock()
-    def fake(self,command,monitor,log,timeout=1200,label='处理阶段'):
-        self.budgets.append(timeout)
-        if len(self.budgets)==1:raise StageTimeout(f'{label}超时')
-        return 1.5
     def test_budgets_stay_inside_the_batch_fuse(self):
         # 每片 9 个时次、单时次 25 分钟 → 最坏 3.75 小时，仍低于 5 小时熔断；重试不会突破单时次预算。
         self.assertEqual(STAGE_BUDGETS,{'extract':600,'regrid':600,'render':1200})
@@ -381,11 +480,21 @@ class StageBudgets(unittest.TestCase):
             with self.assertRaises(StageTimeout):execute_stage(['x'],self.monitor,Mock(),600,'抽取',deadline=deadline)
         self.assertEqual(self.budgets,[])
     def test_timeout_retries_once_with_wider_budget(self):
-        with patch.object(batch_module,'execute',self.fake):
-            seconds=execute_stage(['x'],self.monitor,Mock(),600,'抽取',reset=lambda:self.resets.append('抽取'))
+        def attempt(command,monitor,log,timeout,label):
+            self.budgets.append(timeout)
+            if len(self.budgets)==1:
+                clock.return_value+=timeout
+                raise StageTimeout(f'{label}超时')
+            clock.return_value+=1.5
+            return 1.5
+        def reset():
+            clock.return_value+=2
+            self.resets.append('抽取')
+        with patch('batch.time.monotonic',return_value=100) as clock, patch.object(batch_module,'execute',attempt):
+            seconds=execute_stage(['x'],self.monitor,Mock(),600,'抽取',reset=reset)
         self.assertEqual(self.budgets,[600,900])
         self.assertEqual(self.resets,['抽取'])
-        self.assertEqual(seconds,1.5)
+        self.assertEqual(seconds,603.5)
     def test_second_timeout_is_raised_to_skip_the_time(self):
         def always(command,monitor,log,timeout=1200,label='处理阶段'):
             self.budgets.append(timeout);raise StageTimeout('超时')

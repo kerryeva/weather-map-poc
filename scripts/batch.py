@@ -100,9 +100,47 @@ def directory_bytes(root):
                 continue
     return total
 
+class BatchProgress:
+    """主线程切换阶段，磁盘采样线程每分钟读取一次当前进度。"""
+    def __init__(self,model,shard,report):
+        self.label=model + (f' 分片 {shard}' if shard else '')
+        self.report=report
+        self.total=len(report['plan'])
+        self.stage('准备批次')
+
+    def counts(self):
+        times=self.report['times']
+        completed=len(times)
+        reused=sum(1 for row in times if row.get('resumed'))
+        return f'完成 {completed}/{self.total}｜复用 {reused}｜新生成 {completed-reused}｜剩余 {self.total-completed}'
+
+    def stage(self,name,lead=None):
+        title=f'F{lead:03} {name}' if lead is not None else name
+        counts=self.counts()
+        self.current=(title,time.monotonic(),counts)
+        print(f'[{self.label}] {title}｜{counts}',flush=True)
+
+    def heartbeat(self,free,size):
+        title,started,counts=self.current
+        elapsed=int(time.monotonic()-started)
+        resources=f'磁盘可用 {free/2**30:.1f} GiB｜工作目录 {size/2**30:.2f} GiB'
+        if sys.platform=='linux':
+            try:
+                memory=Path('/proc/meminfo').read_text()
+                available=re.search(r'^MemAvailable:\s+(\d+)',memory,re.MULTILINE)
+                if available:
+                    resources+=f'｜内存可用 {int(available[1])/2**20:.1f} GiB'
+                resources+=f'｜1 分钟平均负载 {os.getloadavg()[0]:.2f}（{os.cpu_count()} 核）'
+            except OSError as error:
+                # 可选的系统指标读不到时，不触发磁盘监控的安全停止。
+                resources+=f'｜系统指标读取失败 {type(error).__name__}'
+        print(f'[{self.label}] 心跳｜{title} 已用 {elapsed} 秒｜{counts}｜{resources}',flush=True)
+
 class DiskMonitor:
-    def __init__(self,work,min_free=2_000_000_000,max_work=8_000_000_000):
+    def __init__(self,work,min_free=2_000_000_000,max_work=8_000_000_000,progress=None):
         self.work=work;self.min_free=min_free;self.max_work=max_work
+        self.progress=progress
+        self.next_heartbeat=time.monotonic()+60
         self.initial_free=shutil.disk_usage(work).free;self.lowest_free=self.initial_free;self.peak_work=0
         self.error=None;self.child=None;self.done=threading.Event();self.thread=None
 
@@ -117,6 +155,11 @@ class DiskMonitor:
         if self.error and child and child.poll() is None:
             try:os.killpg(child.pid,signal.SIGTERM)
             except ProcessLookupError:pass
+        return free,size
+
+    def stage(self,name):
+        if self.progress:
+            self.progress.stage(name,self.progress.report['current_lead'])
 
     def check(self):
         if self.error:raise SafetyStop(self.error)
@@ -125,8 +168,15 @@ class DiskMonitor:
         self.sample();self.check()
         def watch():
             while not self.done.wait(2):
-                try:self.sample()
-                except OSError as error:self.error=f'无法读取磁盘状态：{error}'
+                try:
+                    free,size=self.sample()
+                    # 主线程也会主动采样，只有后台线程负责发心跳。
+                    now=time.monotonic()
+                    if self.progress and now>=self.next_heartbeat:
+                        self.next_heartbeat=now+60
+                        self.progress.heartbeat(free,size)
+                except OSError as error:
+                    self.error=f'磁盘采样或心跳输出失败：{error}'
         self.thread=threading.Thread(target=watch,daemon=True);self.thread.start();return self
 
     def __exit__(self,*unused):
@@ -180,12 +230,17 @@ def execute_stage(command,monitor,log,budget,label,reset=None,deadline=None):
 
     每个阶段实际可用时间还会被「本时次剩余预算」截断，因此放宽阶段预算不会超过
     整批熔断，也不会让一个坏时次吃掉后面时次的时间。"""
+    # 与下载耗时口径一致，包含失败尝试和重试前的清理时间。
+    started=time.monotonic()
     for attempt,seconds in enumerate((budget,int(budget*STAGE_RETRY_FACTOR)),1):
         allowance=seconds
         if deadline is not None:allowance=min(seconds,max(0,deadline-time.monotonic()))
         if allowance<1:raise StageTimeout(f'{label}超时：本时次预算已用完')
         try:
-            return execute(command,monitor,log,timeout=int(allowance),label=f'{label}（第{attempt}次）')
+            stage=f'{label}（第{attempt}次）'
+            monitor.stage(stage)
+            execute(command,monitor,log,timeout=int(allowance),label=stage)
+            return time.monotonic()-started
         except (StageTimeout,StageFailure):
             if attempt>1:raise
             # 重试用干净目录，避免上一次的半个输出被当成成品。
@@ -233,6 +288,7 @@ def download(url,path,monitor,session):
     start=time.monotonic()
     for attempt in (1,2):
         try:
+            monitor.stage(f'下载 {path.stem}（第{attempt}次）')
             result=_download_once(url,path,monitor,session)
             return {**result,'attempts':attempt,'download_seconds':time.monotonic()-start}
         except (requests.RequestException,ValueError):
@@ -358,7 +414,8 @@ def main():
     save()
     if args.plan_only:
         print(json.dumps({'status':'planned','run':report['run'],'times':len(plan),'products':len(definition['products']),'fields':len(definition['fields'])}));return
-    monitor=DiskMonitor(work);publisher=None;lease=None;heartbeat=None;started=time.monotonic()
+    progress=BatchProgress(model,args.shard,report)
+    monitor=DiskMonitor(work,progress=progress);publisher=None;lease=None;heartbeat=None;started=time.monotonic()
     try:
         with monitor:
             if args.mode!='discard':
@@ -395,8 +452,8 @@ def main():
                     if isinstance(lease,str) and foreign_leases(publisher.store,lease):
                         raise SafetyStop('其他任务仍在写入，暂不清理旧批次')
                     publisher.prepare(run_id)
-                progress=prefix+f'runs/{run_id}/progress.json' if not shard else prefix+f'runs/{run_id}/progress-p{shard[0]}.json'
-                publisher.put_json(progress,{'run':report['run'],'processing_sha256':fingerprint,'processor_commit':os.environ.get('PROCESSOR_COMMIT'),'status':'incomplete',
+                progress_key=prefix+f'runs/{run_id}/progress.json' if not shard else prefix+f'runs/{run_id}/progress-p{shard[0]}.json'
+                publisher.put_json(progress_key,{'run':report['run'],'processing_sha256':fingerprint,'processor_commit':os.environ.get('PROCESSOR_COMMIT'),'status':'incomplete',
                     'shard':args.shard,'leads':[x['lead'] for x in plan]})
                 if args.prepare_only:
                     report['status']='prepared';save()
@@ -407,10 +464,13 @@ def main():
                 """处理单个时次：成功写入 report['times'] 并返回 None，失败返回原因字符串。"""
                 lead=item['lead'];time_key=prefix+f'runs/{run_id}/F{lead:03}/';manifest_key=time_key+'manifest.json'
                 if publisher:
+                    progress.stage('检查已有成品',lead)
                     existing=publisher.store.read_json(manifest_key)
                     if existing and valid_time_manifest(existing,definition,lead,fingerprint) and all(publisher.matches(r['object_key'],r['bytes'],r['md5']) for r in existing['products'] if r['status']=='verified'):
                         publisher.publish_time(existing)
-                        report['times'].append({**existing,'resumed':True});save();return None
+                        report['times'].append({**existing,'resumed':True});save()
+                        progress.stage('已复用',lead)
+                        return None
                 # 前次失败遗留也只清理本程序标记下的当前时次，不删除任何源项目文件。
                 current=work/'current'
                 if current.exists():shutil.rmtree(current)
@@ -426,6 +486,7 @@ def main():
                     render_script='render-pool.mjs' if args.product_workers>1 else 'render.mjs'
                     render_seconds=execute_stage(['node','--max-old-space-size=4096',str(ROOT/'scripts'/render_script),str(config)],monitor,
                         report_path.parent/f'F{lead:03}.log',STAGE_BUDGETS['render'],'渲染',deadline=deadline)
+                    monitor.stage('校验成品')
                     rows=json.loads((outputs/'products.json').read_text())
                     if [r['key'] for r in rows]!=[r['key'] for r in definition['products']]:
                         raise ValueError('生成清单缺少产品或顺序异常')
@@ -440,6 +501,7 @@ def main():
                         row['md5']=md5;row['object_key']=time_key+path.name;files.append((row['object_key'],path))
                     verify_seconds=time.monotonic()-verify_start;reserve_seconds=0
                     if publisher:
+                        monitor.stage('上传成品')
                         reserve_start=time.monotonic();publisher.reserve_time(files);reserve_seconds=time.monotonic()-reserve_start
                     upload_start=time.monotonic()
                     for row in rows:
@@ -455,6 +517,7 @@ def main():
                         'storage_backend':args.mode,'storage_snapshot_and_reservation_seconds':reserve_seconds,'product_upload_seconds':upload_seconds if publisher else 0}
                     publish_start=time.monotonic()
                     if publisher:
+                        monitor.stage('发布时效清单')
                         publisher.put_json(manifest_key,one)
                         publisher.publish_time(one)
                     one['timings']['catalog_publish_seconds']=time.monotonic()-publish_start if publisher else 0
@@ -464,37 +527,59 @@ def main():
                     cleanup_start=time.monotonic();shutil.rmtree(current)
                     one['timings']['cleanup_seconds']=time.monotonic()-cleanup_start
                     one['timings']['time_total_seconds']=time.monotonic()-time_start;save()
+                    timings=one['timings']
+                    monitor.stage(f"已生成｜下载 {timings['download_seconds']:.1f}s｜抽取 {extraction_seconds:.1f}s"
+                        f"｜重网格 {regrid_seconds:.1f}s｜渲染 {render_seconds:.1f}s｜校验 {verify_seconds:.1f}s"
+                        f"｜存储预留 {reserve_seconds:.1f}s｜上传 {timings['product_upload_seconds']:.1f}s｜发布 {timings['catalog_publish_seconds']:.1f}s"
+                        f"｜清理 {timings['cleanup_seconds']:.1f}s｜本轮用时 {timings['time_total_seconds']:.1f}s")
                     print(json.dumps({'lead':lead,'status':'verified','products':len(files),'bytes':one['product_bytes'],'work_bytes_after_cleanup':directory_bytes(work)}),flush=True)
                 except (StageTimeout,StageFailure) as error:
                     # 单个时次两次都没成：先记下来，整批跑完再统一重试一次，绝不拖死整片。
+                    progress.stage('本次处理失败，清理临时文件',lead)
                     report['current_lead']=None;save()
                     shutil.rmtree(current,ignore_errors=True)
                     return str(error)
                 except Exception as error:
                     if not transient_storage_error(error):
+                        progress.stage('本次处理失败，停止执行',lead)
                         report['current_lead']=None;save()
                         raise
                     # 存储服务临时故障：已上传的对象按内容寻址保留，整批末尾统一重试该时次。
+                    progress.stage('本次处理失败，清理临时文件',lead)
                     report['current_lead']=None;save()
                     shutil.rmtree(current,ignore_errors=True)
                     return '存储服务暂时不可用：'+public_error(error,args.mode)
                 return None
+            failed_seconds={}
             for item in plan:
                 if time.monotonic()-started>5*3600:raise SafetyStop('整批任务接近时间上限')
                 if heartbeat is not None and heartbeat.lost:raise SafetyStop('写入租约已被其他任务接管，本进程停止上传')
+                attempt_start=time.monotonic()
                 reason=process(item)
                 if reason is None:continue
+                failed_seconds[item['lead']]=time.monotonic()-attempt_start
                 failures.append({'lead':item['lead'],'reason':reason});report['failures']=failures;save()
                 if len(failures)>MAX_SKIPS:raise SafetyStop(f'连续时次失败过多（{len(failures)} 个），停止本片')
                 print(json.dumps({'lead':item['lead'],'status':'skipped','reason':reason},ensure_ascii=False),flush=True)
             if failures:
                 # 收尾重试：同一进程内再跑一遍失败的时次，通常网络与内存已恢复；预算见底就不试。
-                recovered=retry_skipped(failures,plan,process,started,
+                def retry(item):
+                    # 只累计该时次实际处理的两段时间，排除中间其他时次的耗时。
+                    lead=item['lead']
+                    first=failed_seconds[lead]
+                    retry_start=time.monotonic()
+                    reason=process(item)
+                    elapsed=time.monotonic()-retry_start
+                    result='补跑成功' if reason is None else '补跑失败'
+                    progress.stage(f'{result}｜首次 {first:.1f}s｜补跑 {elapsed:.1f}s｜累计 {first+elapsed:.1f}s',lead)
+                    return reason
+                recovered=retry_skipped(failures,plan,retry,started,
                     keep_going=(lambda: not heartbeat.lost) if heartbeat is not None else None)
                 if recovered:report['times'].sort(key=lambda t:t['lead'])
                 report['failures']=failures;save()
             if len(report['times'])+len(failures)!=len(plan):raise ValueError('整批时次未全部完成')
             complete=not failures
+            progress.stage('汇总时效')
             if not complete:
                 # 有跳过的时次：本轮不写完成索引，插件按已发布的时次数显示，下一轮从这里续做。
                 print(json.dumps({'status':'incomplete','run_id':run_id,'completed':len(report['times']),
@@ -532,7 +617,7 @@ def main():
             report['status']='complete' if complete else 'incomplete'
             skipped=('｜跳过：'+','.join(f"F{row['lead']:03d}" for row in failures)) if failures else ''
             step_summary(['### 制图完成' if complete else '### 制图部分完成','',f"- 模式：{model}｜起报：{report['run']}",
-                f"- 时次：{len(report['times'])}/{len(plan)}｜成品字节：{sum(t['product_bytes'] for t in report['times'])}{skipped}"])
+                f"- {progress.counts()}｜成品字节：{sum(t['product_bytes'] for t in report['times'])}{skipped}"])
     except Exception as error:
         report['status']='safety_stop' if isinstance(error,SafetyStop) else 'failed'
         # SDK 错误可能包含账户信息；公开日志只保留错误类型与错误码，详细响应不打印。
@@ -550,6 +635,7 @@ def main():
             except Exception as error:
                 release_error=error
         report['disk']=monitor.metrics();report['elapsed_seconds']=time.monotonic()-started;save()
+        lock.close()
         if release_error is not None:
             # 租约自带 30 分钟有效期，临时故障不再把已完成的批次判红；
             # 主体已经在抛异常时也只记一笔，避免把真正的失败原因盖掉。
