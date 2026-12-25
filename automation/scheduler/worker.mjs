@@ -42,11 +42,12 @@ function sourceTime(value) {
   return typeof value==='string' && /(?:Z|[+-]\d{2}:?\d{2})$/.test(value) ? Date.parse(value) : NaN;
 }
 
-function complete(meta,start,variables) {
+function complete(meta,start,domain,variables) {
   if (sourceTime(meta.reference_time)!==start || !Array.isArray(meta.valid_times) ||
       !Array.isArray(meta.variables) || !variables.every(v=>meta.variables.includes(v))) return false;
   const valid=new Set(meta.valid_times.map(sourceTime));
-  for (let lead=0;lead<=96;lead+=3) if (!valid.has(start+lead*3600000)) return false;
+  const step = domain === 'ncep_gfs013' ? 1 : 3;
+  for (let lead=0;lead<=96;lead+=step) if (!valid.has(start+lead*3600000)) return false;
   return true;
 }
 
@@ -58,7 +59,7 @@ async function readiness(now, request, pending) {
     for (const [domain,variables] of required.get(model)) {
       const meta=await readCycle(domain,start,request);
       if (meta && sourceTime(meta.reference_time)===start) partial=true;
-      if (!meta || !complete(meta,start,variables)) {
+      if (!meta || !complete(meta,start,domain,variables)) {
         ready=false;
         break;
       }

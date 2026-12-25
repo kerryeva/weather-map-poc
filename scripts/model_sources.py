@@ -16,6 +16,7 @@ def build_plan(meta,leads,domain="ecmwf_ifs025",require_complete=True):
     if (require_complete and not meta.get('completed')) or run.hour not in (0,6,12,18) or run.minute or run.second:
         raise ValueError('源起报尚未完整发布或起报时间异常')
     available={stamp(t) for t in meta['valid_times']}
+    folder=BASE+domain+'/'+run.strftime('%Y/%m/%d/%H%MZ/')
     result=[]
     if not leads or len(set(leads))!=len(leads):raise ValueError('时次清单为空或重复')
     for lead in leads:
@@ -23,8 +24,15 @@ def build_plan(meta,leads,domain="ecmwf_ifs025",require_complete=True):
             raise ValueError('只允许0至120小时、每3小时间隔')
         valid=run+timedelta(hours=lead)
         if valid not in available:raise ValueError(f'源目录缺少 F{lead:03}')
-        result.append({'lead':lead,'valid':valid.isoformat().replace('+00:00','Z'),
-            'url':BASE+domain+'/'+run.strftime('%Y/%m/%d/%H%MZ/')+valid.strftime('%Y-%m-%dT%H%M.om')})
+        item={'lead':lead,'valid':valid.isoformat().replace('+00:00','Z'),
+            'url':folder+valid.strftime('%Y-%m-%dT%H%M.om')}
+        if domain=='ncep_gfs013' and lead:
+            # 跨日和分片首帧也只取本次起报目录内的连续小时。
+            previous=[valid-timedelta(hours=offset) for offset in (2,1)]
+            if not available.issuperset(previous):
+                raise ValueError(f'GFS F{lead:03} 缺少前两小时降水资料')
+            item['rain_urls']=[folder+t.strftime('%Y-%m-%dT%H%M.om') for t in previous]
+        result.append(item)
     return run,result
 
 def definition(model,profile):
@@ -57,8 +65,14 @@ def model_plan(spec,candidates,leads):
     plans=[(domain,runs[run][1]) for domain,runs in by_domain.items()]
     plan=[]
     for index,base in enumerate(plans[0][1]):
-        sources=[{'domain':domain,'url':items[index]['url']} for domain,items in plans]
-        plan.append({**base,'sources':sources})
+        sources=[]
+        for domain,items in plans:
+            item=items[index]
+            source={'domain':domain,'url':item['url']}
+            if 'rain_urls' in item:
+                source['rain_urls']=item['rain_urls']
+            sources.append(source)
+        plan.append({'lead':base['lead'],'valid':base['valid'],'url':base['url'],'sources':sources})
     return run,plan,selected
 
 def discover(spec,session):

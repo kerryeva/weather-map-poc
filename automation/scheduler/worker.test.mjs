@@ -6,8 +6,9 @@ import {readFileSync} from 'node:fs';
 const sample=JSON.parse(readFileSync(new URL('../../benchmarks/dual-20261114T00Z.json',import.meta.url)));
 function meta(domain,entry){
   const row=typeof entry==='string'?{reference_time:entry}:entry;
-  return {variables:sample[domain].variables,valid_times:Array.from({length:33},(_,i)=>
-    new Date(Date.parse(row.reference_time)+i*10800000).toISOString()),...row};
+  const step=domain==='ncep_gfs013'?1:3;
+  return {variables:sample[domain].variables,valid_times:Array.from({length:96/step+1},(_,i)=>
+    new Date(Date.parse(row.reference_time)+i*step*3600000).toISOString()),...row};
 }
 const tick = Date.parse('2026-11-15T11:42:00Z');
 const run = {id: 123, head_branch: 'main', event: 'workflow_dispatch', created_at: '2026-11-15T05:40:00Z', conclusion: 'success', status: 'completed'};
@@ -311,6 +312,7 @@ test('旧起报更新、缺中间时效、只有 F048、缺变量或缺 GFS 地�
     {[newest]:{reference_time:ref,valid_times:times.map(t=>t.slice(0,-1))}},
     {[g25]:ref}, {[g25]:ref,[g13]:'2026-11-15T00:00:00Z'},
     {[g25]:ref,[g13]:{reference_time:ref,variables:[]}},
+    {[g25]:ref,[g13]:{reference_time:ref,valid_times:meta('ncep_gfs013',ref).valid_times.filter((_,i)=>i!==95)}},
     {[newest.replace('0600Z','0000Z')]:{reference_time:'2026-11-15T00:00:00Z',last_modified_time:new Date(tick).toISOString()}}
   ];
   for(const cycles of cases) {

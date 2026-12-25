@@ -304,15 +304,20 @@ def prepare_fields(item,spec,current,monitor,session,log_dir,deadline=None):
         domain=source['domain'];native=current/domain;om=current/(domain+'.om')
         metrics=download(source['url'],om,monitor,session)
         names=[f['variable'] for f in spec['fields'] if f['domain']==domain]
-        extract_seconds+=execute_stage([sys.executable,str(ROOT/'scripts/extract.py'),str(om),str(native),json.dumps(names),str(lead),domain],
+        extract_seconds+=execute_stage([sys.executable,str(ROOT/'scripts/extract.py'),str(om),str(native),json.dumps(names),str(lead),domain,*source.get('rain_urls',[])],
             monitor,log_dir/f'F{lead:03}-{domain}-extract.log',STAGE_BUDGETS['extract'],'抽取',
             reset=lambda: shutil.rmtree(native,ignore_errors=True),deadline=deadline)
         entries=json.loads((native/'metadata.json').read_text())
+        sources.append({**source,**metrics})
+        for row in entries:
+            for extra in row.pop('rain_sources',[]):
+                sources.append({'domain':domain,**extra})
+                extract_seconds-=extra['download_seconds']
         source_fields.extend([{**row,'domain':domain} for row in entries]);om.unlink()
         config=current/'regrid.json';config.write_text(json.dumps({'inputDir':str(native),'outputDir':str(fields),'domain':domain}))
         regrid_seconds+=execute_stage(['node',str(ROOT/'scripts/regrid.mjs'),str(config)],monitor,
             log_dir/f'F{lead:03}-{domain}-regrid.log',STAGE_BUDGETS['regrid'],'重网格',deadline=deadline)
-        shutil.rmtree(native);sources.append({**source,**metrics});monitor.sample();monitor.check()
+        shutil.rmtree(native);monitor.sample();monitor.check()
     return sources,source_fields,extract_seconds,regrid_seconds
 
 def parse_leads(value):
@@ -404,6 +409,8 @@ def main():
         'products':definition['products'],'line_sigma':2,'rain_trace_kernel':[1,4,6,4,1],'rain_display_subdivision':2,'cape_sigma':.5,'other_fill_sigma':2,
         'version':'weather-tiles-v1' if args.model else 'ifs-batch-v1','source_code_sha256':source_fingerprint()}
     processing['product_workers']=args.product_workers
+    if model=='GFS' and args.profile=='full':
+        processing['rain_accumulation_hours']=3
     fingerprint=hashlib.sha256(encoded(processing)).hexdigest()
     run_id=run.strftime('%Y%m%d%H')+'-'+fingerprint[:12]
     report={'status':'planned','mode':args.mode,'run':run.isoformat(),'run_id':run_id,'processing_sha256':fingerprint,
@@ -511,7 +518,7 @@ def main():
                         row.pop('file',None)
                     upload_seconds=time.monotonic()-upload_start
                     one={**item,'model':model,'run':report['run'],'profile':args.profile,'processing_sha256':fingerprint,'products':rows,'source':sources[0],'sources':sources,'source_fields':source_fields,
-                        'product_bytes':sum(r.get('bytes',0) for r in rows),'rain_accumulation_hours':None if lead==0 else (3 if model=='IFS' else 1)}
+                        'product_bytes':sum(r.get('bytes',0) for r in rows),'rain_accumulation_hours':3 if lead and args.profile=='full' else None}
                     one['timings']={'regrid_seconds':regrid_seconds,'download_seconds':sum(s['download_seconds'] for s in sources),'extraction_seconds':extraction_seconds,
                         'render_seconds':render_seconds,'pre_upload_verify_seconds':verify_seconds,
                         'storage_backend':args.mode,'storage_snapshot_and_reservation_seconds':reserve_seconds,'product_upload_seconds':upload_seconds if publisher else 0}
