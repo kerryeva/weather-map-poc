@@ -10,6 +10,9 @@ on:
       TARGET_BUCKET: {required: true}
       TARGET_KEY: {required: true}
       TARGET_SECRET: {required: true}
+      GRIDS_R2_ACCOUNT_ID: {required: false}
+      GRIDS_R2_ACCESS_KEY_ID: {required: false}
+      GRIDS_R2_SECRET_ACCESS_KEY: {required: false}
 permissions:
   contents: read
 env:
@@ -111,6 +114,7 @@ jobs:
     timeout-minutes: 330
     env:
       SHARD: ${{ matrix.shard }}/4
+      GRID_ENABLED: ${{ secrets.GRIDS_R2_ACCOUNT_ID != '' && secrets.GRIDS_R2_ACCESS_KEY_ID != '' && secrets.GRIDS_R2_SECRET_ACCESS_KEY != '' }}
     concurrency:
       group: auto-weather-${{ inputs.model }}-${{ matrix.shard }}
       cancel-in-progress: false
@@ -156,7 +160,11 @@ jobs:
         shell: bash
         run: |
           export "${MODEL}_R2_BUCKET=$TARGET_BUCKET" "${MODEL}_R2_ACCESS_KEY_ID=$TARGET_KEY" "${MODEL}_R2_SECRET_ACCESS_KEY=$TARGET_SECRET"
-          python scripts/batch.py --metadata "$RUNNER_TEMP/scheduled-metadata.json" --shard "$SHARD" --skip-prepare \
+          grid_args=()
+          if [[ "$GRID_ENABLED" == true && "$SCOPE" != height && -f scripts/upload_grids.py ]]; then
+            grid_args=(--grid-output "$RUNNER_TEMP/grids")
+          fi
+          python scripts/batch.py "${grid_args[@]}" --metadata "$RUNNER_TEMP/scheduled-metadata.json" --shard "$SHARD" --skip-prepare \
             --model "$MODEL" --profile full --leads all --mode r2 \
             --product-workers 4 --work "$RUNNER_TEMP/work" --report "$RUNNER_TEMP/report/run.json"
       - name: Publish selected products
@@ -179,8 +187,22 @@ jobs:
             full) profile=full; leads=all; shard_args=(--shard "$SHARD" --skip-prepare) ;;
             *) exit 2 ;;
           esac
-          python scripts/batch.py --model "$MODEL" --profile "$profile" --leads "$leads" --mode r2 \
+          grid_args=()
+          if [[ "$GRID_ENABLED" == true && "$SCOPE" != height && -f scripts/upload_grids.py ]]; then
+            grid_args=(--grid-output "$RUNNER_TEMP/grids")
+          fi
+          python scripts/batch.py "${grid_args[@]}" --model "$MODEL" --profile "$profile" --leads "$leads" --mode r2 \
             "${shard_args[@]}" --product-workers 4 --work "$RUNNER_TEMP/work" --report "$RUNNER_TEMP/report/run.json"
+
+      - name: Publish verified forecast grids separately
+        if: ${{ !cancelled() && env.GRID_ENABLED == 'true' && env.SCOPE != 'height' && hashFiles('scripts/upload_grids.py') != '' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          GRIDS_R2_ACCOUNT_ID: ${{ secrets.GRIDS_R2_ACCOUNT_ID }}
+          GRIDS_R2_ACCESS_KEY_ID: ${{ secrets.GRIDS_R2_ACCESS_KEY_ID }}
+          GRIDS_R2_SECRET_ACCESS_KEY: ${{ secrets.GRIDS_R2_SECRET_ACCESS_KEY }}
+        run: python -u scripts/upload_grids.py "$RUNNER_TEMP/report/run.json" "$RUNNER_TEMP/grids"
 
   # The attempt may have been persisted before a prepare-only or upload error.
   prepare_failed:

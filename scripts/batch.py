@@ -296,11 +296,55 @@ def download(url,path,monitor,session):
             if attempt==2:raise
             monitor.check();time.sleep(3)
 
-def prepare_fields(item,spec,current,monitor,session,log_dir,deadline=None):
+def grid_sources(sources):
+    return [{k: row[k] for k in ('domain','url','bytes','etag','sha256','variable') if k in row}
+            for row in sources]
+
+
+def forecast_inputs(output, run_id, manifest, definition, packed=None):
+    model, lead = manifest['model'], manifest['lead']
+    cycle = datetime.fromisoformat(manifest['run']).astimezone(UTC).strftime('%Y%m%d%H')
+    if run_id != cycle + '-' + manifest['processing_sha256'][:12] or manifest['profile'] != 'full':
+        raise ValueError('仅发布对应地图批次的完整产品格点')
+    fields = {f['variable']: f['domain'] for f in definition['fields']
+              if lead or f['variable'] != 'precipitation'}
+    sources = grid_sources(manifest['sources'])
+    if packed is None:
+        # 复用地图时只从同一份原资料的本机打包结果补发，不重新下载或制图。
+        directory = output / model.lower() / cycle / f'F{lead:03}'
+        candidates = sorted(directory.glob('local-*/index.json'),
+                            key=lambda path: path.stat().st_mtime_ns, reverse=True)
+        folder = next((p.parent for p in candidates
+                       if json.loads(p.read_bytes())['sources'] == sources), None)
+    else:
+        folder = Path(packed['folder'])
+    return folder, model, run_id, lead, sources, fields
+
+
+def publish_forecast(root, output, run_id, manifest, definition, protected, reserve, packed=None):
+    from grid_publish import publish
+
+    args = forecast_inputs(output, run_id, manifest, definition, packed)
+    return publish(root, *args, protected=[output, *protected], reserve=reserve)
+
+
+def pack_forecast_domain(job, domain, native, om, names, sources, final):
+    # OM 单位读取与压缩留在独立进程，超时或解码库退出不进入制图重试。
+    request = dict(job, domain=domain, native=str(native), om=str(om), names=names, final=final,
+                   sources=grid_sources(sources))
+    result = subprocess.run([sys.executable, str(ROOT/'scripts/grid_forecast.py')],
+                            input=json.dumps(request), capture_output=True, text=True, timeout=60)
+    if result.returncode:
+        raise ValueError(result.stderr.strip().splitlines()[-1] if result.stderr else
+                         f'格点子进程退出 {result.returncode}')
+    return json.loads(result.stdout)
+
+
+def prepare_fields(item,spec,current,monitor,session,log_dir,deadline=None,grid_job=None,*,repair_sources=None):
     fields=current/'fields'
     lead=item['lead']
     sources=[];source_fields=[];extract_seconds=0;regrid_seconds=0
-    for source in item['sources']:
+    for position, source in enumerate(item['sources'], start=1):
         domain=source['domain'];native=current/domain;om=current/(domain+'.om')
         metrics=download(source['url'],om,monitor,session)
         names=[f['variable'] for f in spec['fields'] if f['domain']==domain]
@@ -308,17 +352,64 @@ def prepare_fields(item,spec,current,monitor,session,log_dir,deadline=None):
             monitor,log_dir/f'F{lead:03}-{domain}-extract.log',STAGE_BUDGETS['extract'],'抽取',
             reset=lambda: shutil.rmtree(native,ignore_errors=True),deadline=deadline)
         entries=json.loads((native/'metadata.json').read_text())
+        first_source = len(sources)
         sources.append({**source,**metrics})
         for row in entries:
             for extra in row.pop('rain_sources',[]):
                 sources.append({'domain':domain,**extra})
                 extract_seconds-=extra['download_seconds']
-        source_fields.extend([{**row,'domain':domain} for row in entries]);om.unlink()
+        source_fields.extend([{**row,'domain':domain} for row in entries])
+        if repair_sources is not None:
+            original = [s for s in repair_sources if s['domain'] == domain]
+            if grid_sources(sources[first_source:]) != original:
+                raise ValueError(f'{domain} 原资料版本已变化，停止补生成')
+        if grid_job and 'result' not in grid_job:
+            started = time.monotonic()
+            try:
+                expected = [name for name in names if lead or name != 'precipitation']
+                final = position == len(item['sources'])
+                result = pack_forecast_domain(grid_job, domain, native, om, expected,
+                                              sources[first_source:], final)
+                if final:
+                    grid_job['result'] = result
+                else:
+                    grid_job['previous'] = result
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                grid_job['result'] = dict(status='failed', domain=domain, error=str(error))
+                print(f'F{lead:03} {domain} 格点失败，继续制图：{error}', file=sys.stderr)
+            # 格点等待时间不占用原有制图时限。
+            elapsed = time.monotonic() - started
+            grid_job['elapsed'] += elapsed
+            if deadline is not None:
+                deadline += elapsed
+        om.unlink()
+        if repair_sources is not None:
+            shutil.rmtree(native)
+            continue
         config=current/'regrid.json';config.write_text(json.dumps({'inputDir':str(native),'outputDir':str(fields),'domain':domain}))
         regrid_seconds+=execute_stage(['node',str(ROOT/'scripts/regrid.mjs'),str(config)],monitor,
             log_dir/f'F{lead:03}-{domain}-regrid.log',STAGE_BUDGETS['regrid'],'重网格',deadline=deadline)
         shutil.rmtree(native);monitor.sample();monitor.check()
     return sources,source_fields,extract_seconds,regrid_seconds
+
+def repair_forecast(item, definition, manifest, output, protected, session):
+    # 只接受模式计划生成的源地址。逐域核对原资料后补打包，不重采样或制图。
+    import tempfile
+
+    run = datetime.fromisoformat(manifest['run']).astimezone(UTC)
+    if item['valid'] != manifest['valid']:
+        raise ValueError('补生成时次与原地图不符')
+    with tempfile.TemporaryDirectory() as tmp, DiskMonitor(Path(tmp)) as monitor:
+        job = dict(model=manifest['model'], cycle=run.strftime('%Y%m%d%H'),
+                   run=run.isoformat().replace('+00:00','Z'), lead=item['lead'],
+                   valid=item['valid'], output=str(output), protected=[str(p) for p in protected],
+                   reserve=monitor.min_free, elapsed=0)
+        prepare_fields(item, definition, Path(tmp), monitor, session, Path(tmp),
+                       grid_job=job, repair_sources=grid_sources(manifest['sources']))
+    if job['result']['status'] != 'verified':
+        raise ValueError(job['result']['error'])
+    return job['result']
+
 
 def parse_leads(value):
     if value=='all':return list(range(0,97,3))
@@ -344,6 +435,9 @@ def main():
     parser.add_argument('--model',choices=['IFS','GFS'],help='独立发布指定模式；省略则沿用旧IFS测试入口')
     parser.add_argument('--mode',choices=['discard','local','r2'],default='discard')
     parser.add_argument('--output',type=Path)
+    parser.add_argument('--grid-repair',action='store_true',help='地图复用且本机及格点桶均缺数据时，允许重取缺失时效的同版原资料')
+    parser.add_argument('--grid-store',type=Path,help='本地格点发布演练目录，仅配合 local 和 --grid-output')
+    parser.add_argument('--grid-output',type=Path,help='另存本地原生格点，默认关闭')
     parser.add_argument('--bucket',default=os.environ.get('R2_BUCKET',''))
     parser.add_argument('--metadata',type=Path)
     parser.add_argument('--leads',default='all')
@@ -467,6 +561,35 @@ def main():
                     step_summary(['### 批次准备完成','',f"- 模式：{model}｜起报：{report['run']}",f"- run_id：{run_id}",f"- 时次：{len(plan)}"])
                     print(json.dumps({'status':'prepared','run_id':run_id,'leads':len(plan),'run':report['run']}));return
             report['status']='running';failures=[];report['failures']=failures;save()
+            def publish_grids(item, manifest, packed=None):
+                if not args.grid_store or args.mode != 'local':
+                    return
+                started_at = time.monotonic()
+                try:
+                    if not args.grid_output:
+                        raise ValueError('格点发布需要 --grid-output')
+                    from grid_publish import NeedsGridData
+
+                    def publish_local(data):
+                        return publish_forecast(args.grid_store, args.grid_output, run_id,
+                                                manifest, definition, [work, args.output],
+                                                monitor.min_free, data)
+                    try:
+                        result = publish_local(packed)
+                    except NeedsGridData:
+                        if not args.grid_repair or packed is not None:
+                            raise
+                        data = repair_forecast(item, definition, manifest, args.grid_output,
+                                               [work, args.output, args.grid_store], session)
+                        result = publish_local(data)
+                        result['regenerated'] = True
+                except Exception as error:
+                    # 格点发布边界独立记录错误，不进入地图的重试与停机处理。
+                    result = dict(status='failed', error=str(error))
+                    print(f"格点发布失败：{error}", file=sys.stderr)
+                report.setdefault('grid_publications', []).append(dict(
+                    lead=manifest['lead'], elapsed=time.monotonic()-started_at, **result))
+
             def process(item):
                 """处理单个时次：成功写入 report['times'] 并返回 None，失败返回原因字符串。"""
                 lead=item['lead'];time_key=prefix+f'runs/{run_id}/F{lead:03}/';manifest_key=time_key+'manifest.json'
@@ -475,6 +598,7 @@ def main():
                     existing=publisher.store.read_json(manifest_key)
                     if existing and valid_time_manifest(existing,definition,lead,fingerprint) and all(publisher.matches(r['object_key'],r['bytes'],r['md5']) for r in existing['products'] if r['status']=='verified'):
                         publisher.publish_time(existing)
+                        publish_grids(item, existing)
                         report['times'].append({**existing,'resumed':True});save()
                         progress.stage('已复用',lead)
                         return None
@@ -486,7 +610,24 @@ def main():
                 time_start=time.monotonic()
                 try:
                     deadline=time_start+TIMESTEP_BUDGET
-                    sources,source_fields,extraction_seconds,regrid_seconds=prepare_fields(item,definition,current,monitor,session,report_path.parent,deadline=deadline)
+                    grid_job = None
+                    if args.grid_output:
+                        grid_job = dict(model=model, cycle=run.strftime('%Y%m%d%H'),
+                                        run=report['run'].replace('+00:00','Z'), lead=lead,
+                                        valid=item['valid'], output=str(args.grid_output),
+                                        protected=[str(work)], reserve=monitor.min_free, elapsed=0)
+                        if args.mode == 'r2':
+                            grid_job['reserve'] += monitor.max_work
+                        if args.mode == 'local':
+                            grid_job['protected'].append(str(args.output))
+                            if args.grid_store:
+                                grid_job['protected'].append(str(args.grid_store))
+                    sources,source_fields,extraction_seconds,regrid_seconds=prepare_fields(
+                        item,definition,current,monitor,session,report_path.parent,deadline=deadline,grid_job=grid_job)
+                    if grid_job:
+                        deadline += grid_job['elapsed']
+                        report.setdefault('grids', []).append(dict(
+                            lead=lead, elapsed=grid_job['elapsed'], **grid_job['result']))
                     job={'model':model,'fieldsDir':str(current/'fields'),'scratchDir':str(scratch),'outputDir':str(outputs),
                         'profile':args.profile,'lead':lead,'maxzoom':args.maxzoom,'python':sys.executable,'productWorkers':args.product_workers}
                     config=current/'job.json';config.write_text(json.dumps(job))
@@ -529,6 +670,8 @@ def main():
                         publisher.publish_time(one)
                     one['timings']['catalog_publish_seconds']=time.monotonic()-publish_start if publisher else 0
                     one['timings']['time_until_ready_seconds']=time.monotonic()-time_start if publisher else None
+                    if grid_job and grid_job['result']['status'] == 'verified':
+                        publish_grids(item, one, grid_job['result'])
                     report['times'].append(one);monitor.sample();monitor.check()
                     report['disk']=monitor.metrics();report['elapsed_seconds']=time.monotonic()-started;save()
                     cleanup_start=time.monotonic();shutil.rmtree(current)

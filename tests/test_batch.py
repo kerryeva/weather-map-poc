@@ -1,5 +1,5 @@
 import json,os,subprocess,sys,tempfile,time,unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr,redirect_stdout
 from io import StringIO
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -211,6 +211,126 @@ class StopReason(unittest.TestCase):
         with patch.dict(os.environ,{},clear=True):step_summary(['x'])
 
 class BatchProgressTest(unittest.TestCase):
+    def test_grid_timeout_does_not_block_local_publish(self):
+        import numpy as np
+        from omfiles import OmFileWriter
+
+        def local_source(url, path, monitor, session):
+            writer = OmFileWriter(str(path))
+            heights = np.tile(np.linspace(5200, 5800, 1440, dtype=np.float32), (721, 1))
+            field = writer.write_array(heights, [64, 64], name='geopotential_height_500hPa', scale_factor=1)
+            writer.close(writer.write_group('root', [field]))
+            return dict(url=url, download_seconds=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / 'report.json'
+            args = ['batch.py', '--model', 'GFS', '--profile', '500hpa', '--leads', '0',
+                    '--metadata', str(batch_module.ROOT/'benchmarks/dual-20261114T00Z.json'),
+                    '--mode', 'local', '--output', tmp+'/maps', '--work', tmp+'/work',
+                    '--maxzoom', '0', '--report', str(report), '--grid-output', tmp+'/grids']
+            with (
+                patch.object(sys, 'argv', args),
+                patch('batch.download', local_source),
+                patch('batch.pack_forecast_domain', side_effect=subprocess.TimeoutExpired('grid', 60)),
+                redirect_stdout(StringIO()), redirect_stderr(StringIO()) as warnings,
+            ):
+                batch_module.main()
+            data = json.loads(report.read_bytes())
+            self.assertEqual(data['status'], 'complete')
+            self.assertEqual(data['grids'][0]['status'], 'failed')
+            self.assertIn('格点失败', warnings.getvalue())
+            product = data['times'][0]['products'][0]
+            path = Path(tmp) / 'maps' / product['object_key']
+            self.assertEqual(batch_module.digests(path)[0], product['sha256'])
+            self.assertNotIn('grids', json.loads((path.parent/'manifest.json').read_bytes()))
+
+    def test_grid_only_regeneration_matches_original_map_and_skips_regrid(self):
+        import numpy as np
+        from omfiles import OmFileWriter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / "sample.om"
+            writer = OmFileWriter(str(source))
+            unit = writer.write_scalar("m", "unit")
+            heights = np.tile(np.linspace(5200, 5800, 1440, dtype=np.float32), (721, 1))
+            field = writer.write_array(heights, [64, 64], name="geopotential_height_500hPa",
+                                       scale_factor=1, children=[unit])
+            writer.close(writer.write_group("root", [field]))
+            etag = "original"
+
+            def download_fixture(url, path, monitor, session):
+                path.write_bytes(source.read_bytes())
+                return dict(url=url, download_seconds=0, etag=etag,
+                            bytes=path.stat().st_size, sha256=batch_module.digests(path)[0])
+
+            # 用单字段的已发布清单模拟复用地图，真实执行 OM 提取、压缩与发布。
+            spec = batch_module.product_definition("GFS", "500hpa")
+            report = folder / "report.json"
+            args = ["batch.py", "--model", "GFS", "--profile", "full", "--leads", "0",
+                    "--metadata", str(batch_module.ROOT / "benchmarks/dual-20261114T00Z.json"),
+                    "--mode", "local", "--output", tmp+"/maps", "--work", tmp+"/work",
+                    "--maxzoom", "0", "--report", str(report)]
+            with (patch.object(sys, "argv", args), patch("batch.product_definition", return_value=spec),
+                  patch("batch.download", side_effect=download_fixture) as download_source,
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+                with patch.object(sys, "argv", args+["--prepare-only"]):
+                    batch_module.main()
+                first = json.loads(report.read_bytes())
+                store = LocalStore(folder / "maps", prefix="weather-v1/gfs/preview/")
+                prefix = store.prefix + "runs/" + first["run_id"] + "/F000/"
+                key = prefix + "height.pmtiles"
+                path = folder / "maps" / key
+                md5 = store.put(key, b"tile")
+                original = dict(key=spec["products"][0]["key"], status="verified", object_key=key,
+                                sha256=batch_module.digests(path)[0], md5=md5, bytes=4)
+                plan = first["plan"][0]
+                sources = [dict(plan["sources"][0], sha256=batch_module.digests(source)[0],
+                                bytes=source.stat().st_size, etag=etag)]
+                store.put(prefix + "manifest.json", encoded(dict(
+                    plan, run=first["run"], model="GFS", profile="full", sources=sources,
+                    processing_sha256=first["processing_sha256"], products=[original], product_bytes=4)))
+                modified = path.stat().st_mtime_ns
+                args.extend(["--grid-output", tmp+"/grids", "--grid-store", tmp+"/bucket"])
+                batch_module.main()
+                self.assertEqual(download_source.call_count, 0)
+                self.assertEqual(json.loads(report.read_bytes())["grid_publications"][0]["status"], "failed")
+                args.append("--grid-repair")
+                etag = "changed"
+                batch_module.main()
+                mismatch = json.loads(report.read_bytes())
+                self.assertIn("原资料版本", mismatch["grid_publications"][0]["error"])
+                self.assertEqual(mismatch["status"], "complete")
+                self.assertFalse((folder / "bucket/gfs/available.json").exists())
+                etag = "original"
+                with patch("batch.execute_stage", wraps=execute_stage) as stages:
+                    batch_module.main()
+                    self.assertEqual(stages.call_count, 1)
+                    self.assertTrue(stages.call_args.args[0][1].endswith("extract.py"))
+                repaired = json.loads(report.read_bytes())
+                self.assertTrue(repaired["grid_publications"][0]["regenerated"])
+                self.assertTrue(repaired["times"][0]["resumed"])
+                self.assertEqual(first["run_id"], repaired["run_id"])
+                batch_module.main()
+                self.assertEqual(download_source.call_count, 2)
+                self.assertEqual(json.loads(report.read_bytes())["grid_publications"][0]["uploaded"], 0)
+                # 独立上传步骤在新 runner 上没有上次打包物，普通运行不能重新下载。
+                import upload_grids
+                remote = dict(repaired, mode="r2")
+                empty = folder / "new-runner"
+                missing = upload_grids.grid_r2.NeedsGridData("missing")
+                with patch("grid_r2.publish", side_effect=[missing, missing,
+                           {"status": "published", "uploaded": 1}]) as publish:
+                    result = upload_grids.upload(None, remote, empty)
+                    self.assertEqual(result[0]["status"], "failed")
+                    self.assertEqual(download_source.call_count, 2)
+                    result = upload_grids.upload(None, remote, empty, repair=True)
+                    self.assertTrue(result[0]["regenerated"])
+                    self.assertEqual(download_source.call_count, 3)
+                    self.assertTrue((publish.call_args.args[1] / "index.json").exists())
+                self.assertEqual(path.stat().st_mtime_ns, modified)
+                self.assertEqual(batch_module.digests(path)[0], original["sha256"])
+
     def test_local_publish_logs_reuse_without_downloading(self):
         root=batch_module.ROOT
         with tempfile.TemporaryDirectory() as tmp:
@@ -643,6 +763,8 @@ class Fingerprint(unittest.TestCase):
                 batch_module.ROOT=root
                 base=batch_module.source_fingerprint()
                 (root/'scripts'/'batch.py').write_text('print(3)\n')
+                (root/'scripts'/'grid_pack.py').write_text('print(4)\n')
+                (root/'scripts'/'grid_forecast.py').write_text('print(5)\n')
                 self.assertEqual(base,batch_module.source_fingerprint())
                 (root/'src'/'tiles.mjs').write_text('export const a=2;\n')
                 self.assertNotEqual(base,batch_module.source_fingerprint())

@@ -52,3 +52,6 @@ jobs:
       TARGET_BUCKET: ${{ secrets[format('{0}_R2_BUCKET', matrix.model)] }}
       TARGET_KEY: ${{ secrets[format('{0}_R2_ACCESS_KEY_ID', matrix.model)] }}
       TARGET_SECRET: ${{ secrets[format('{0}_R2_SECRET_ACCESS_KEY', matrix.model)] }}
+      GRIDS_R2_ACCOUNT_ID: ${{ secrets.GRIDS_R2_ACCOUNT_ID }}
+      GRIDS_R2_ACCESS_KEY_ID: ${{ secrets.GRIDS_R2_ACCESS_KEY_ID }}
+      GRIDS_R2_SECRET_ACCESS_KEY: ${{ secrets.GRIDS_R2_SECRET_ACCESS_KEY }}
