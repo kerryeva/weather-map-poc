@@ -70,6 +70,62 @@ class GridPublication(unittest.TestCase):
         deleted = client.delete_objects.call_args.kwargs["Delete"]["Objects"]
         self.assertEqual({item["Key"] for item in deleted}, unused)
 
+    def test_r2_rechecks_unique_names_only_when_capacity_requires_it(self):
+        sample = self.sample()
+        raw = (sample[0] / "index.json").read_bytes()
+        entry, fields = grids.check_index(raw, *sample[1:], self.sources, self.fields)
+        index = "gfs/" + grids.index_key(entry)
+        slot = "gfs/" + grids.location(entry)
+        orphan = slot + "c"*64 + "/unused.bin"
+        files = {"gfs/" + grids.field_key(entry, f): (sample[0] / f["file"]).read_bytes()
+                 for f in fields.values()}
+        catalog = grids.encode(dict(version=1, model="GFS", entries=[entry], history={}))
+        files.update({index: raw, "gfs/available.json": catalog, orphan: b"unused"})
+        objects = {k: dict(LastModified=self.now-timedelta(days=365), Size=len(v)) for k, v in files.items()}
+        budget = sum(map(len, files.values())) + len(raw) + len(catalog) - len(files[orphan])
+        client = Mock()
+        client.delete_objects.return_value = {}
+        with patch.object(grid_r2, "inventory", return_value=objects), \
+                patch.object(grid_r2, "read", side_effect=lambda _, k: (files.get(k), None)) as read, \
+                patch.object(grid_r2, "write", return_value="lock"):
+            args = (client, *sample, self.sources, self.fields)
+            self.assertEqual(grid_r2.publish(*args)["removed"], 0)
+            self.assertEqual(sum(c.args[1] == index for c in read.call_args_list), 1)
+            files[index] = b"broken"
+            with self.assertRaisesRegex(OSError, "容量不足"):
+                grid_r2.publish(*args, budget=budget)
+            client.delete_objects.assert_not_called()
+            files[index] = raw
+            result = grid_r2.publish(*args, budget=budget)
+            self.assertEqual(result["peakBytes"], budget)
+            self.assertEqual(client.delete_objects.call_args.kwargs["Delete"]["Objects"], [{"Key": orphan}])
+
+    def test_r2_shortfall_protects_grace_pending_and_unreadable_slots(self):
+        sample = self.sample()
+        raw = (sample[0] / "index.json").read_bytes()
+        entry, fields = grids.check_index(raw, *sample[1:], self.sources, self.fields)
+        slot = "gfs/" + grids.location(entry)
+        protected = {"gfs/" + grids.index_key(entry),
+                     *("gfs/" + grids.field_key(entry, f) for f in fields.values())}
+        pending = slot + "c"*64 + "/pending.bin"
+        spare = slot + "d"*64 + "/spare.bin"
+        retired = slot.replace("F000", "F003") + "b"*64 + "/old.bin"
+        objects = {k: dict(LastModified=self.now-timedelta(hours=2), Size=10)
+                   for k in protected | {pending, spare, retired}}
+        client = Mock()
+        client.delete_objects.return_value = {}
+        now = self.now.timestamp()
+        entries = [dict(entry, expires=now+60)]
+        args = (client, objects, "gfs/", entries, {pending}, now, Mock())
+        with patch.object(grid_r2, "read", return_value=(None, None)) as read:
+            self.assertEqual(grid_r2.reclaim(*args, shortfall=10), (1, []))
+            read.assert_not_called()
+            self.assertNotIn(retired, objects)
+            self.assertEqual(grid_r2.reclaim(*args, shortfall=10), (0, [slot]))
+        with patch.object(grid_r2, "read", return_value=(raw, "tag")):
+            self.assertEqual(grid_r2.reclaim(*args, shortfall=10), (1, []))
+        self.assertEqual(set(objects), protected | {pending})
+
     def test_r2_capacity_blocks_before_field_and_catalog_writes(self):
         sample = self.sample()
         with patch.object(grid_r2, "read", return_value=(None, None)), \

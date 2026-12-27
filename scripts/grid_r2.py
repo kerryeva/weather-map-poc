@@ -106,7 +106,7 @@ def inventory(client):
     return objects
 
 
-def reclaim(client, objects, prefix, entries, pending, now, check):
+def reclaim(client, objects, prefix, entries, pending, now, check, *, shortfall=0):
     live = {}
     for entry in entries:
         if entry.get("expires", float("inf")) > now:
@@ -118,6 +118,20 @@ def reclaim(client, objects, prefix, entries, pending, now, check):
 
     obsolete = []
     deferred = []
+    unverified = []
+
+    def unused(slot, candidates):
+        for row in live[slot]:
+            index = prefix + index_key(row)
+            data, _ = read(client, index)
+            if not data or sha256(data).hexdigest() != row["indexSha256"]:
+                deferred.append(slot)
+                return set()
+            candidates.discard(index)
+            for field in json.loads(data)["fields"].values():
+                candidates.discard(prefix + field_key(row, field))
+        return candidates
+
     for slot, keys in slots.items():
         candidates = {key for key in keys if key not in pending
                       and objects[key]["LastModified"].timestamp() <= now - GRACE}
@@ -130,17 +144,21 @@ def reclaim(client, objects, prefix, entries, pending, now, check):
         names = {key.rsplit("/", 1)[1] for key in keys}
         indexes = {prefix + index_key(row) for row in live[slot]}
         if len(names) == len(keys) and all(k in indexes for k in keys if k.endswith("/index.json")):
+            if shortfall > 0:
+                unverified.append((slot, candidates))
             continue
-        for row in live[slot]:
-            data, _ = read(client, prefix + index_key(row))
-            if not data or sha256(data).hexdigest() != row["indexSha256"]:
-                deferred.append(slot)
+        obsolete.extend(unused(slot, candidates))
+
+    # 同一时效可能残留未发布的异名字段。常规清理仍不足时才追加索引读取。
+    if unverified:
+        shortfall -= sum(objects[key]["Size"] for key in obsolete)
+        for slot, candidates in unverified:
+            if shortfall <= 0:
                 break
-            candidates.discard(prefix + index_key(row))
-            for field in json.loads(data)["fields"].values():
-                candidates.discard(prefix + field_key(row, field))
-        else:
-            obsolete.extend(candidates)
+            check()
+            removable = unused(slot, candidates)
+            obsolete.extend(removable)
+            shortfall -= sum(objects[key]["Size"] for key in removable)
     for start in range(0, len(obsolete), 1000):
         check()
         batch = obsolete[start:start+1000]
@@ -175,13 +193,15 @@ def publish(client, folder, model, run_id, lead, sources, fields, *, budget=BUDG
         objects = inventory(client)
         index = prefix + index_key(entry)
         targets = {prefix + field_key(entry, f): f for f in rows.values()}
+        extra = sum(f["bytes"] for key, f in targets.items() if key not in objects)
+        required = extra + len(body) + len(raw)
         # 首次发布或目录意外缺失时，不凭空目录推断历史对象可删。
         removed, deferred = (0, [])
         if entries:
+            shortfall = sum(o["Size"] for o in objects.values()) + required - budget
             removed, deferred = reclaim(client, objects, prefix, entries, {*targets, index},
-                                        now.timestamp(), check)
-        extra = sum(f["bytes"] for key, f in targets.items() if key not in objects)
-        peak = sum(o["Size"] for o in objects.values()) + extra + len(body) + len(raw)
+                                        now.timestamp(), check, shortfall=shortfall)
+        peak = sum(o["Size"] for o in objects.values()) + required
         if peak > budget:
             raise OSError("格点桶合计容量不足")
 
