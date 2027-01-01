@@ -225,7 +225,7 @@ def execute(command,monitor,log,timeout=1200,label='处理阶段'):
             monitor.child=None
     return time.monotonic()-start
 
-def execute_stage(command,monitor,log,budget,label,reset=None,deadline=None):
+def execute_stage(command,monitor,log,budget,label,reset=None,deadline=None,on_failure=None):
     """阶段超时按 1.5 倍预算重试一次；仍超时抛 StageTimeout，由主循环跳过本时次。
 
     每个阶段实际可用时间还会被「本时次剩余预算」截断，因此放宽阶段预算不会超过
@@ -241,7 +241,8 @@ def execute_stage(command,monitor,log,budget,label,reset=None,deadline=None):
             monitor.stage(stage)
             execute(command,monitor,log,timeout=int(allowance),label=stage)
             return time.monotonic()-started
-        except (StageTimeout,StageFailure):
+        except (StageTimeout,StageFailure) as error:
+            if on_failure is not None:on_failure(error)
             if attempt>1:raise
             # 重试用干净目录，避免上一次的半个输出被当成成品。
             if reset is not None:reset()
@@ -628,12 +629,20 @@ def main():
                         deadline += grid_job['elapsed']
                         report.setdefault('grids', []).append(dict(
                             lead=lead, elapsed=grid_job['elapsed'], **grid_job['result']))
-                    job={'model':model,'fieldsDir':str(current/'fields'),'scratchDir':str(scratch),'outputDir':str(outputs),
+                    job={'model':model,'cycle':run.strftime('%Y%m%d%H'),'fieldsDir':str(current/'fields'),'scratchDir':str(scratch),'outputDir':str(outputs),
                         'profile':args.profile,'lead':lead,'maxzoom':args.maxzoom,'python':sys.executable,'productWorkers':args.product_workers}
                     config=current/'job.json';config.write_text(json.dumps(job))
                     render_script='render-pool.mjs' if args.product_workers>1 else 'render.mjs'
+                    render_log=report_path.parent/f'F{lead:03}.log'
+                    def record_render_failure(error):
+                        # 同一日志文件在重试时会被重写，保留本时次第一次失败的现场。
+                        errors=report.setdefault('first_render_errors',{})
+                        key=f'F{lead:03}'
+                        if key not in errors:
+                            errors[key]={'reason':str(error),'details':log_tail(render_log)}
+                            save()
                     render_seconds=execute_stage(['node','--max-old-space-size=4096',str(ROOT/'scripts'/render_script),str(config)],monitor,
-                        report_path.parent/f'F{lead:03}.log',STAGE_BUDGETS['render'],'渲染',deadline=deadline)
+                        render_log,STAGE_BUDGETS['render'],'渲染',deadline=deadline,on_failure=record_render_failure)
                     monitor.stage('校验成品')
                     rows=json.loads((outputs/'products.json').read_text())
                     if [r['key'] for r in rows]!=[r['key'] for r in definition['products']]:

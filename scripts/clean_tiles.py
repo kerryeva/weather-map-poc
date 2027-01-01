@@ -18,20 +18,30 @@ def polygons(geometry):
 
 def decode_rings(rings,counts=None,tolerate_orphan_holes=False):
  parts=[];current=[]
+ after_collapse=False
+ previous_surface=None
  for r in rings:
-  if len(r)<4 or area(r)==0:
-   # 量化后坍缩成线的外环会被丢掉，它带着的孔洞就失去了外环；这类残环不能猜连接，直接丢弃更安全。
+  signed_area=area(r) if len(r)>=4 else 0
+  if signed_area==0:
+   after_collapse=True
+   previous_surface=None
    if counts is not None:counts['degenerate_rings_removed']+=1
    continue
-  if area(r)>0:
+  if signed_area>0:
    if current:parts.append(Polygon(current[0],current[1:]))
    current=[r]
-  else:
-   if not current:
-    if not tolerate_orphan_holes:raise ValueError('MVT 孔洞缺少外环，不能猜测连接')
-    if counts is not None:counts['orphan_holes_removed']=counts.get('orphan_holes_removed',0)+1
-    continue
-   current.append(r)
+   after_collapse=False
+   previous_surface=None
+   continue
+  # 量化可能压扁外环，也可能只压扁一个孔。只排除与前一个面完全分离的
+  # 残孔，避免 make_valid 把错挂的孔变成填色岛。相接的孔仍参与正常修复。
+  if current and after_collapse and previous_surface is None:
+   previous_surface=prep(Polygon(current[0],current[1:]))
+  if not current or (previous_surface is not None and previous_surface.disjoint(Polygon(r))):
+   if not tolerate_orphan_holes:raise ValueError('MVT 孔洞缺少外环，不能猜测连接')
+   if counts is not None:counts['orphan_holes_removed']=counts.get('orphan_holes_removed',0)+1
+   continue
+  current.append(r)
  if current:parts.append(Polygon(current[0],current[1:]))
  return MultiPolygon(parts) if len(parts)>1 else parts[0] if parts else GeometryCollection()
 

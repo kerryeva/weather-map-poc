@@ -371,6 +371,7 @@ class BatchProgressTest(unittest.TestCase):
             job=json.loads(Path(command[-1]).read_text())
             lead=job['lead']
             attempts[lead]+=1
+            log.write_text(f"[render] {job['cycle']} F{lead:03} attempt={attempts[lead]}\n")
             clock.return_value+=2 if lead==0 else 3
             if lead==3 or attempts[lead]<4:
                 raise StageFailure(label+'退出码 1')
@@ -402,7 +403,10 @@ class BatchProgressTest(unittest.TestCase):
             self.assertIn('本轮用时 4.0s',logs)
             self.assertIn('F000 补跑成功｜首次 4.0s｜补跑 4.0s｜累计 8.0s',logs)
             self.assertIn('F003 补跑失败｜首次 6.0s｜补跑 6.0s｜累计 12.0s',logs)
-            timings=json.loads(report.read_text())['times'][0]['timings']
+            saved=json.loads(report.read_text())
+            self.assertEqual(saved['first_render_errors']['F000']['details'],['[render] 2026111400 F000 attempt=1'])
+            self.assertEqual(saved['first_render_errors']['F003']['details'],['[render] 2026111400 F003 attempt=1'])
+            timings=saved['times'][0]['timings']
             self.assertEqual(timings['render_seconds'],4)
             self.assertEqual(timings['time_total_seconds'],4)
             self.assertIn('完成 1/2｜复用 0｜新生成 1｜剩余 1',summary.read_text())
@@ -548,6 +552,22 @@ class StageFailures(unittest.TestCase):
             with self.assertRaises(StageFailure) as caught:execute(['node','x.mjs'],self.monitor,log,label='渲染')
         self.assertIsInstance(caught.exception,SafetyStop)
         self.assertIn('渲染',str(caught.exception));self.assertIn('7',str(caught.exception))
+    def test_render_pool_keeps_first_child_error_in_batch_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            job=folder/'job.json'
+            job.write_text(json.dumps(dict(model='GFS',profile='500hpa',cycle='2026122800',
+                lead=78,maxzoom=5,productWorkers=2,fieldsDir=tmp,scratchDir=tmp+'/scratch',
+                outputDir=tmp+'/out',python=sys.executable)))
+            with redirect_stdout(StringIO()) as output, self.assertRaises(StageFailure):
+                execute(['node','scripts/render-pool.mjs',str(job)],self.monitor,folder/'stage.log')
+            log=output.getvalue()
+            self.assertIn('2026122800 F078 GFS-500-height-default',log)
+            self.assertIn('geopotential_height_500hPa',log)
+            self.assertIn('ENOENT',log)
+            self.assertIn('render.mjs:',log)
+            self.assertFalse((folder/'out/products.json').exists())
+
     def test_failure_retries_once_then_propagates(self):
         calls=[]
         def boom(*_args,**_kwargs):

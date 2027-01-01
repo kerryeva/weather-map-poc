@@ -1,4 +1,4 @@
-import {dynamicScale,dynamicThresholds} from './dynamic-scales.mjs';
+import {dynamicScale,dynamicThresholds,FIRST_POSITIVE} from './dynamic-scales.mjs';
 import {contours} from 'd3-contour';
 import polygonClipping from 'polygon-clipping';
 import {STYLES as DEFINITIONS,colorFor as fillColor,TEMP_COLD_FILL,coldFillColor} from './catalog.mjs';
@@ -7,6 +7,54 @@ import {rainDisplayGrid} from './rain.mjs';
 
 // 用相邻双精度数表达闭区间/严格大于，避免固定 epsilon 错分临界值。
 function nextAbove(value){const b=new DataView(new ArrayBuffer(8));b.setFloat64(0,value);b.setBigUint64(0,b.getBigUint64(0)+1n);return b.getFloat64(0);}
+
+// 先由 D3 在格边中点闭环并确定孔洞归属，再按原场线性内插。
+// 接近平行时，方向余弦的差异只有夹角的平方量级。给端点留出
+// 16 * sqrt(Number.EPSILON) 格，避免共点和选边歧义（0.25° 格距约 6.6 mm）。
+const EDGE_MARGIN = 2**-22;
+
+function contourLevels(field,nx,ny,thresholds){
+ const layers=contours().size([nx,ny]).thresholds(thresholds).smooth(false)(field);
+ for(const layer of layers){
+  const level=layer.value===FIRST_POSITIVE ? 0 : layer.value;
+  for(const polygon of layer.coordinates)for(const ring of polygon)for(const point of ring){
+   const [x,y]=point;
+   if(x===0||x===nx||y===0||y===ny)continue;
+   // D3 格点中心为半整数，交点只有沿格边的那个坐标是整数。
+   const horizontal=Number.isInteger(x);
+   const index=Math.floor(y)*nx+Math.floor(x);
+   const a=field[index-(horizontal ? 1 : nx)],b=field[index];
+   // 缺测视为负无穷，取趋近有效端的极限，仍要防止交点压到有效格点上。
+   let fraction;
+   if(Number.isNaN(a))fraction=1;
+   else if(Number.isNaN(b))fraction=0;
+   else fraction=(level-a)/(b-a);
+   const axis=horizontal ? 0 : 1;
+   point[axis]=point[axis]+Math.max(EDGE_MARGIN,Math.min(1-EDGE_MARGIN,fraction))-.5;
+  }
+ }
+ return layers;
+}
+
+function clipBand(band,next,world){
+ const outer=band.coordinates,inner=next?.coordinates;
+ let stage='色带差集';
+ try{
+  const region=inner?.length?polygonClipping.difference(outer,inner):outer;
+  if(!region.length)return [];
+  stage='世界范围裁剪';
+  return polygonClipping.intersection(region,world);
+ }catch(error){
+  // 只在失败时统计几何规模，保留原始异常与调用栈。低温填色使用取反后的阈值。
+  const describe=polygons=>{
+   let rings=0,points=0;
+   for(const polygon of polygons)for(const ring of polygon){rings++;points+=ring.length;}
+   return polygons.length+'/'+rings+'/'+points;
+  };
+  error.bandDetail=stage+' 阈值=['+band.value+', '+(next?.value??'+∞')+') 面/环/点='+describe(outer)+' 减 '+describe(inner??[]);
+  throw error;
+ }
+}
 
 // 先生成共享阈值区域再求差。此处不各自平滑/简化相邻色带的边界。
 export function fillBands(id,values,grid,{sigma=0,onSmoothing,variant}={}){
@@ -29,16 +77,15 @@ export function fillBands(id,values,grid,{sigma=0,onSmoothing,variant}={}){
  const thresholds=scale?dynamicThresholds(scale,min,max):[...new Set(levels)].filter(v=>v<=max+epsilon).sort((a,b)=>a-b);
  const nx=grid.nx+2,padded=new Float64Array(nx*grid.ny);
  for(let y=0;y<grid.ny;y++){const at=y*nx,from=y*grid.nx;padded[at]=field[from+grid.nx-1];padded.set(field.subarray(from,from+grid.nx),at+1);padded[at+nx-1]=field[from];}
- const cumulative=contours().size([nx,grid.ny]).thresholds(thresholds).smooth(true)(padded);
+ const cumulative=contourLevels(padded,nx,grid.ny,thresholds);
  const xmin=1.5,xmax=xmin+360/grid.dx,limit=85.05112878;
  const ymin=(-limit-grid.latMin)/grid.dy+.5,ymax=(limit-grid.latMin)/grid.dy+.5;
  const world=[[[xmin,ymin],[xmax,ymin],[xmax,ymax],[xmin,ymax],[xmin,ymin]]];
  const features=[];
  for(let i=0;i<cumulative.length;i++){
   const band=cumulative[i],color=fillColor(id,band.value,variant);if(!color||!band.coordinates.length)continue;
-  const next=cumulative[i+1]?.coordinates;
-  const region=next?.length?polygonClipping.difference(band.coordinates,next):band.coordinates;
-  if(!region.length)continue;const clipped=polygonClipping.intersection(region,world);if(!clipped.length)continue;
+  const clipped=clipBand(band,cumulative[i+1],world);
+  if(!clipped.length)continue;
   features.push({type:'Feature',properties:{value:band.value,color,...(scale?{scaleVersion:2}:{}),...(id==='cape'?{capeScaleVersion:3}:{})},geometry:{type:'MultiPolygon',coordinates:clipped.map(p=>p.map(r=>r.map(([x,y])=>[Math.max(-180,Math.min(180,grid.lonMin+(x-1.5)*grid.dx)),Math.max(-limit,Math.min(limit,grid.latMin+(y-.5)*grid.dy))])))}});
  }
  return {type:'FeatureCollection',features};
@@ -64,7 +111,7 @@ export function coldFillBands(values,grid,{breaks=TEMP_COLD_FILL.breaks,colors=T
  }
  const activeThresholds=breaks.map(b=>-b).filter(t=>t<=-minTemp);
  if(!activeThresholds.length)return {type:'FeatureCollection',features:[]};
- const cumulative=contours().size([nx,grid.ny]).thresholds(activeThresholds).smooth(true)(paddedNeg);
+ const cumulative=contourLevels(paddedNeg,nx,grid.ny,activeThresholds);
  const xmin=1.5,xmax=xmin+360/grid.dx,limit=85.05112878;
  const ymin=(-limit-grid.latMin)/grid.dy+.5,ymax=(limit-grid.latMin)/grid.dy+.5;
  const world=[[[xmin,ymin],[xmax,ymin],[xmax,ymax],[xmin,ymax],[xmin,ymin]]];
@@ -72,10 +119,7 @@ export function coldFillBands(values,grid,{breaks=TEMP_COLD_FILL.breaks,colors=T
  for(let i=0;i<cumulative.length;i++){
   const band=cumulative[i],tempEdge=-band.value,color=coldFillColor(tempEdge,{breaks,colors});
   if(!color||!band.coordinates.length)continue;
-  const next=cumulative[i+1]?.coordinates;
-  const region=next?.length?polygonClipping.difference(band.coordinates,next):band.coordinates;
-  if(!region.length)continue;
-  const clipped=polygonClipping.intersection(region,world);
+  const clipped=clipBand(band,cumulative[i+1],world);
   if(!clipped.length)continue;
   features.push({type:'Feature',properties:{value:tempEdge,color},geometry:{type:'MultiPolygon',coordinates:clipped.map(p=>p.map(r=>r.map(([x,y])=>[Math.max(-180,Math.min(180,grid.lonMin+(x-1.5)*grid.dx)),Math.max(-limit,Math.min(limit,grid.latMin+(y-.5)*grid.dy))])))}});
  }

@@ -14,6 +14,34 @@ class GeometryTests(unittest.TestCase):
   self.assertEqual(metric['degenerate_rings_removed'],1)
   self.assertEqual(fixed['geometry'],[])
 
+ def test_orphan_after_another_polygon_does_not_become_a_filled_island(self):
+  # geojson-vt 量化后的两组环。第二个细长外环压成对角线，孔洞仍有一个单位面积。
+  outer=[[0,0],[20,0],[20,20],[0,20],[0,0]]
+  hole=[[5,5],[5,15],[15,15],[15,5],[5,5]]
+  collapsed=[[30,30],[40,40],[40,40],[30,30],[30,30]]
+  orphan=[[32,32],[32,33],[33,33],[33,32],[32,32]]
+  fixed,metric=clean_feature({'type':3,'geometry':[outer,hole,collapsed,orphan],'tags':{}})
+  self.assertTrue(decode_rings(fixed['geometry']).equals(decode_rings([outer,hole])))
+  self.assertEqual(metric['orphan_holes_removed'],1)
+  self.assertEqual(metric['degenerate_rings_removed'],1)
+
+ def test_orphan_inside_an_existing_hole_does_not_fill_it(self):
+  outer=[[0,0],[20,0],[20,20],[0,20],[0,0]]
+  hole=[[5,5],[5,15],[15,15],[15,5],[5,5]]
+  collapsed=[[6,6],[14,14],[6,6]]
+  orphan=[[8,8],[8,9],[9,9],[9,8],[8,8]]
+  fixed,metric=clean_feature({'type':3,'geometry':[outer,hole,collapsed,orphan],'tags':{}})
+  self.assertTrue(decode_rings(fixed['geometry']).equals(decode_rings([outer,hole])))
+  self.assertEqual(metric['orphan_holes_removed'],1)
+
+ def test_collapsed_hole_does_not_detach_the_next_real_hole(self):
+  outer=[[0,0],[20,0],[20,20],[0,20],[0,0]]
+  collapsed=[[1,1],[2,2],[1,1]]
+  hole=[[5,5],[5,15],[15,15],[15,5],[5,5]]
+  fixed,metric=clean_feature({'type':3,'geometry':[outer,collapsed,hole],'tags':{}})
+  self.assertEqual(decode_rings(fixed['geometry']).area,300)
+  self.assertEqual(metric['orphan_holes_removed'],0)
+
  def test_real_hole_is_still_subtracted(self):
   shell=[[0,0],[20,0],[20,20],[0,20],[0,0]]
   hole=[[5,5],[5,15],[15,15],[15,5],[5,5]]
@@ -47,8 +75,9 @@ class GeometryTests(unittest.TestCase):
   self.assertTrue(g.is_valid);self.assertTrue(g.covers(Point(15,10)));self.assertEqual(g.area,600);self.assertEqual(metric['invalid_before'],1)
  def test_touching_hole_remains_unfilled(self):
   rings=[[[0,0],[30,0],[30,30],[0,30],[0,0]],[[0,10],[0,20],[10,20],[10,10],[0,10]]]
-  fixed,_=clean_feature({'type':3,'geometry':rings,'tags':{}});g=decode_rings(fixed['geometry'])
-  self.assertTrue(g.is_valid);self.assertFalse(g.covers(Point(5,15)));self.assertTrue(g.covers(Point(25,15)))
+  for geometry in [rings,[rings[0],[[2,2],[3,3],[2,2]],rings[1]]]:
+   fixed,_=clean_feature({'type':3,'geometry':geometry,'tags':{}});g=decode_rings(fixed['geometry'])
+   self.assertTrue(g.is_valid);self.assertFalse(g.covers(Point(5,15)));self.assertTrue(g.covers(Point(25,15)))
 
  def test_clean_tiles_handles_extra_layer_with_empty_main_layer(self):
   script=Path(__file__).resolve().parents[1]/'scripts'/'clean_tiles.py'

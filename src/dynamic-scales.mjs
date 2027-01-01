@@ -24,10 +24,13 @@ export function dynamicColor(scale,value){
  return index<0?colors.at(-2):colors[index];
 }
 
+// Float32 最小正值只用于区分 >0 和 >=0，不代表物理零线的位置。
+export const FIRST_POSITIVE = 2**-149;
+
 export function dynamicThresholds(scale,min,max){
  const edges=[...scale.breaks],last=edges.at(-1);
  // D3 等值面包含阈值。单独留出零值，正端点归入内侧，超出才用端点色。
- edges.splice(edges.indexOf(0)+1,0,2**-149); // Float32 最小正值
+ edges.splice(edges.indexOf(0)+1,0,FIRST_POSITIVE);
  edges[edges.length-1]=last+2**(Math.floor(Math.log2(last))-52);
  if(min<edges[0])edges.unshift(min);
  return edges.filter(edge=>edge<=max);
